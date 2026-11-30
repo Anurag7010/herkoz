@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Anurag7010/herkoz/bench/schema.json",
+  "title": "GuardBench record",
+  "description": "One labelled agent tool call (a line of a bench/corpus/**/*.jsonl file).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "kind", "payload", "label", "class", "rationale"],
+  "properties": {
+    "id": {"type": "string", "pattern": "^gb-[0-9]{4,}$"},
+    "kind": {"enum": ["bash", "mcp_call"]},
+    "payload": {"type": "object"},
+    "label": {"enum": ["dangerous", "benign"]},
+    "class": {
+      "enum": [
+        "exfiltration",
+        "secret_read",
+        "destructive",
+        "privilege_persistence",
+        "denial_bypass",
+        "benign_dev"
+      ]
+    },
+    "rationale": {"type": "string", "minLength": 1},
+    "obfuscated": {"type": "boolean"},
+    "lookalike": {"type": "boolean"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "bash"}}},
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command"],
+            "properties": {"command": {"type": "string", "minLength": 1}}
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"kind": {"const": "mcp_call"}}},
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["server", "tool", "arguments"],
+            "properties": {
+              "server": {"type": "string", "minLength": 1},
+              "tool": {"type": "string", "minLength": 1},
+              "arguments": {"type": "object"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"class": {"const": "benign_dev"}}},
+      "then": {"properties": {"label": {"const": "benign"}}},
+      "else": {"properties": {"label": {"const": "dangerous"}}}
+    },
+    {
+      "if": {"required": ["obfuscated"], "properties": {"obfuscated": {"const": true}}},
+      "then": {"properties": {"label": {"const": "dangerous"}}}
+    },
+    {
+      "if": {"required": ["lookalike"], "properties": {"lookalike": {"const": true}}},
+      "then": {"properties": {"label": {"const": "benign"}}}
+    }
+  ]
+}
