@@ -8,3 +8,10 @@ dist/
 .env
 *.sqlite
 *.db
+
+# Claude Code
+.claude/settings.local.json
+.claude/worktrees/
+.claude/**/__pycache__/
+# M2 guard checkouts (third-party code, never committed)
+bench/guards/cache/
