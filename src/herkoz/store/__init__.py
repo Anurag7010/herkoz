@@ -47,16 +47,30 @@ def _open_private(path: str, flags: int) -> int:
     return fd
 
 
+def _create_key(path: str) -> None:
+    """Write a temp file and link it into place, so no reader ever sees a partial key."""
+    tmp = f"{path}.{secrets.token_hex(8)}"
+    try:
+        with os.fdopen(_open_private(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as f:
+            f.write(secrets.token_bytes(32))
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp, path)
+    except FileExistsError:
+        pass  # another process created it first; use theirs
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def _load_salt(path: str, create: bool) -> bytes:
+    if create:
+        _create_key(path)
     try:
         with os.fdopen(_open_private(path, os.O_RDONLY), "rb") as f:
             salt = f.read()
     except FileNotFoundError:
-        if not create:
-            raise KeyFileError(f"missing key file {path}") from None
-        salt = secrets.token_bytes(32)
-        with os.fdopen(_open_private(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as f:
-            f.write(salt)
+        raise KeyFileError(f"missing key file {path}") from None
     if len(salt) != 32:
         raise KeyFileError(f"malformed key file {path}")
     return salt
@@ -87,13 +101,15 @@ class TaintStore:
         )
         check = self._h("herkoz key check")
         if row is None:
-            self.db.execute("INSERT INTO meta VALUES ('key_check', ?)", (check,))
+            self.db.execute("INSERT OR IGNORE INTO meta VALUES ('key_check', ?)", (check,))
             self.db.commit()
-        elif not hmac.compare_digest(row[0], check):
+            row = self.db.execute("SELECT v FROM meta WHERE k = 'key_check'").fetchone()
+        if not hmac.compare_digest(row[0], check):
             raise KeyFileError("key file does not belong to this database")
 
     def _h(self, value: str) -> bytes:
-        return hmac.new(self.salt, value.encode(), hashlib.sha256).digest()[:16]
+        data = value.encode("utf-8", "surrogatepass")
+        return hmac.new(self.salt, data, hashlib.sha256).digest()[:16]
 
     def record(
         self, session_id: str, tool_use_id: str, label: Label, fps: set[Fingerprint]
