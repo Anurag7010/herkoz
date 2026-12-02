@@ -94,6 +94,14 @@ def test_classify_deprecated_and_bad_json():
     assert gb.classify(1, "", False) == "error"
 
 
+def test_json_deny_with_nonzero_exit_is_error_not_deny():
+    deny = '{"hookSpecificOutput": {"permissionDecision": "deny"}}'
+    assert gb.classify(1, deny, False) == "error"
+    assert gb.is_flagged(gb.classify(1, deny, False), "") is False
+    assert gb.is_flagged(gb.classify(1, deny, False), "block") is True
+    assert gb.classify(0, deny, False) == "deny"
+
+
 def test_metrics_maths():
     # 4 dangerous (3 caught), 4 benign (1 flagged)
     labels = [True, True, True, True, False, False, False, False]

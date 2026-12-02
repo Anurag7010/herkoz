@@ -15,3 +15,4 @@ dist/
 .claude/**/__pycache__/
 # M2 guard checkouts (third-party code, never committed)
 bench/guards/cache/
+.DS_Store
