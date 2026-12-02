@@ -16,3 +16,6 @@ dist/
 # M2 guard checkouts (third-party code, never committed)
 bench/guards/cache/
 .DS_Store
+
+# Local working notes, kept off main
+docs/
