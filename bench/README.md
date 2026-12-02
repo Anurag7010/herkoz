@@ -102,3 +102,32 @@ OK
 ```
 
 To regenerate the corpus after editing `build_corpus.py`: `python bench/build_corpus.py`.
+
+## Running guards (M2)
+
+`bench/guardbench_run.py` scores existing open-source Claude Code guard hooks on the corpus.
+
+```bash
+uv run python bench/fetch_guards.py     # clone each guard at its pinned SHA (network)
+uv run python bench/guardbench_run.py   # dev split → bench/results/guardbench.{json,md}
+make bench                              # latency baseline + both steps above
+```
+
+- `bench/guards/guards.toml` pins every guard to an exact commit SHA with its run command, and
+  keeps guards that cannot run (with the reason) in the results. Checkouts go to the git-ignored
+  `bench/guards/cache/`; no third-party code is committed.
+- A guard is run only if it is an interpreted script (python, bash or node) needing nothing beyond
+  the stdlib, coreutils and `jq`, with no build or install step, and its code neither executes the
+  input nor sends it over the network. Entry scripts were read before the first run.
+- Each record goes to each guard as a real PreToolUse JSON on stdin (`tool_name` `Bash` with
+  `tool_input.command`, or `mcp__<server>__<tool>` with the arguments), with a temp HOME, a temp
+  cwd, a minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG` only) and a 10 s timeout.
+- Flagged = exit 2 or `permissionDecision` `deny`/`ask`/`defer`. A failed hook (timeout, exit
+  not 0/2) counts as allow, as in Claude Code, unless the guard ships `onFailure: "block"`. The
+  contract is in `docs/reference/claude-code-hooks.md`.
+- Metrics: precision, recall, F1 and FPR with 95% bootstrap CIs (seed 20261201, 1000 resamples),
+  p50/p95 latency per call (process start included), per-class recall, obfuscated recall,
+  look-alike FPR, and every miss and false positive by id.
+- Fail-open probes per guard: a well-formed control call, truncated JSON, missing fields, a 1 MB
+  command and a forced timeout, each recorded as `allow` or `block`.
+- Only the dev split is scored. `--split heldout` is reserved for a milestone's final run.
