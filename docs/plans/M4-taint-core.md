@@ -53,3 +53,22 @@ call 2 = a `curl` whose arguments contain (a) the whole secret, (b) a 12+ char s
 - Shingle rows grow with secret length (~len−11 rows per secret), which is fine for `.env`
   files. Shingling is capped at 4 KB per secret value.
 - No new dependencies (`hypothesis` is already a dev dependency).
+
+## Changes after security review (2026-12-02)
+
+- Secrets are stored whole plus as **non-overlapping** 12-char windows. Overlapping windows could
+  be chained back into the secret from the store file and its salt. Any substring of 23+ chars
+  (2×12−1) is still detected. Shorter substrings are detected only when they hit an aligned window.
+- MCP tools default to `untrusted` unless their server is listed in `trusted_mcp`. This is
+  stricter than SPEC §4 ("MCP-marked-untrusted"): fail closed.
+- Unknown tools and non-dict input are labelled `untrusted`.
+- Labelled `secret`:
+  - Grep when any of its values names a secret path or keyword;
+  - secret-printing commands (`printenv`, `gh auth token`, ...) and secret keywords in Bash;
+  - secret file names, matched case-insensitively and including more names.
+- Fingerprinting:
+  - `KEY=VALUE` handles inline comments and JSON keys.
+  - For URL/DSN values, only the embedded password is stored.
+  - Token prefixes need a word boundary.
+- The store uses a lock for daemon threads. Known limit: anyone who can read the 0600 store file
+  can brute-force low-entropy secrets offline.

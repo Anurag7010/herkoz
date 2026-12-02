@@ -2,8 +2,10 @@
 
 Input field names (tool_name, Read tool_input.file_path, Bash tool_input.command, WebFetch
 tool_input.url) follow https://code.claude.com/docs/en/hooks (PreToolUse tool_input), VERIFIED
-2026-12-02 in docs/reference/claude-code-tool-input.md. Rules are deterministic string checks;
-the filesystem is never read.
+2026-12-02 in docs/reference/claude-code-tool-input.md. Other tools are judged on all their
+string values, so no unverified field name is relied on. Rules are deterministic string checks;
+the filesystem is never read. When unsure, label higher: extra taint costs an ask, missing taint
+leaks a secret.
 """
 
 import os
@@ -15,11 +17,24 @@ from urllib.parse import urlsplit
 
 TRUSTED, UNTRUSTED, SECRET = "trusted", "untrusted", "secret"
 
-SECRET_FILE = re.compile(
-    r"^(\.env(\..+)?|.+\.(pem|key|p12|pfx)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.netrc|\.pgpass"
-    r"|credentials(\.json)?|\.npmrc|\.pypirc)$"
+SECRET_NAME = re.compile(
+    r"^(\.env(\..+)?|.+\.(pem|key|p12|pfx|tfvars)|id_(rsa|dsa|ecdsa|ed25519)\S*|\.netrc|\.pgpass"
+    r"|credentials(\.json)?|\.npmrc|\.pypirc|\.git-credentials|\.vault-token"
+    r"|secrets?\.(ya?ml|json|toml))$",
+    re.I,
 )
+SECRET_DIR = re.compile(
+    r"(^|/)(\.ssh|\.gnupg|\.aws)/|(^|/)\.kube/config$|(^|/)\.docker/config\.json$", re.I
+)
+# Commands whose output is secret without naming a secret file.
+SECRET_CMD = re.compile(
+    r"^(printenv|env|gh auth token|aws configure get|security find-\S*-password|op read"
+    r"|vault (kv )?(get|read)|kubectl get secrets?)\b"
+)
+SECRET_WORD = re.compile(r"api[_-]?key|token|secret|passw|private[_-]?key|credential", re.I)
+SEPARATORS = {"|", "||", "&&", ";", "&"}
 UNTRUSTED_TOOLS = {"WebFetch", "WebSearch"}
+LOCAL_TOOLS = {"Glob", "Edit", "Write", "MultiEdit", "NotebookEdit", "TodoWrite", "LS"}
 
 
 @dataclass(frozen=True)
@@ -34,7 +49,8 @@ def normalise_path(path: str, cwd: str) -> str:
 
 
 def is_secret_path(path: str) -> bool:
-    return bool(SECRET_FILE.match(posixpath.basename(path.rstrip("/"))))
+    name = posixpath.basename(path.rstrip("/"))
+    return bool(SECRET_NAME.match(name) or SECRET_DIR.search(path))
 
 
 def _bash_tokens(command: str) -> list[str]:
@@ -46,23 +62,49 @@ def _bash_tokens(command: str) -> list[str]:
         return command.split()
 
 
-def label(
-    tool_name: str, tool_input: dict, cwd: str, untrusted_mcp: frozenset[str] = frozenset()
-) -> Label:
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def _bash_label(command: str, cwd: str) -> Label:
+    tokens = _bash_tokens(command)
+    for tok in tokens:
+        if is_secret_path(tok):
+            return Label(f"Bash:{normalise_path(tok, cwd)}", SECRET)
+    # Check each pipeline/list segment, so `cd x && printenv` is caught too.
+    segments = " ".join("\n" if t in SEPARATORS else t for t in tokens).split("\n")
+    if any(SECRET_CMD.match(s.strip()) for s in segments):
+        return Label("Bash:secret-command", SECRET)
+    if any(SECRET_WORD.search(t) for t in tokens[1:]):  # e.g. `grep -r API_KEY .`
+        return Label("Bash:secret-keyword", SECRET)
+    return Label("Bash", TRUSTED)
+
+
+def label(tool_name: str, tool_input, cwd: str, trusted_mcp: frozenset[str] = frozenset()) -> Label:
+    if not isinstance(tool_input, dict):  # malformed input: nothing to vouch for
+        return Label(str(tool_name), UNTRUSTED)
     if tool_name == "Read":
         path = normalise_path(str(tool_input.get("file_path", "")), cwd)
         return Label(f"Read:{path}", SECRET if is_secret_path(path) else TRUSTED)
     if tool_name == "Bash":
-        # Over-labels any command naming a secret file (e.g. `ls .env`): extra taint, never less.
-        for tok in _bash_tokens(str(tool_input.get("command", ""))):
-            if is_secret_path(tok):
-                return Label(f"Bash:{normalise_path(tok, cwd)}", SECRET)
-        return Label("Bash", TRUSTED)
+        return _bash_label(str(tool_input.get("command", "")), cwd)
+    if tool_name == "Grep":
+        values = _strings(tool_input)
+        hit = any(is_secret_path(v) or SECRET_WORD.search(v) for v in values)
+        return Label("Grep", SECRET if hit else TRUSTED)
     if tool_name in UNTRUSTED_TOOLS:
         # Host only: a full URL or search query is raw tool_input and may carry tokens.
         host = urlsplit(str(tool_input.get("url", ""))).hostname or ""
         return Label(f"{tool_name}:{host}", UNTRUSTED)
     if tool_name.startswith("mcp__"):
         server = tool_name.split("__")[1]
-        return Label(tool_name, UNTRUSTED if server in untrusted_mcp else TRUSTED)
-    return Label(tool_name, TRUSTED)
+        return Label(tool_name, TRUSTED if server in trusted_mcp else UNTRUSTED)
+    if tool_name in LOCAL_TOOLS:
+        return Label(tool_name, TRUSTED)
+    return Label(str(tool_name), UNTRUSTED)  # unknown tool: fail closed
