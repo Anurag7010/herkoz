@@ -1,10 +1,10 @@
 """Taint store: per-session salted hashes of fingerprints in stdlib sqlite3.
 
 Raw values are never written: each value is stored as HMAC-SHA256(salt, value), truncated to
-16 bytes. The salt is random per store file; it only changes hash bytes, never a match result.
-Known limit: whoever can read the file (mode 0600) gets the salt and can brute-force
-low-entropy secrets such as short passwords offline; high-entropy secrets stay out of reach
-because windows do not overlap (see herkoz.fingerprint).
+16 bytes. The salt lives in `<db>.key`, so the database alone cannot be used to guess values.
+A missing or wrong key raises: carrying on with a new one would silently match nothing.
+Known limit: whoever reads BOTH files (mode 0600) can rebuild stored secrets offline, because
+rolling windows overlap (see herkoz.fingerprint).
 """
 
 import hashlib
@@ -15,7 +15,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 
-from herkoz.fingerprint import Fingerprint, candidates, stored_windows
+from herkoz.fingerprint import Fingerprint, candidates, shingles
 from herkoz.labeller import Label
 
 SCHEMA = """
@@ -37,29 +37,86 @@ class Hit:
     tool_use_id: str
 
 
+class KeyFileError(RuntimeError):
+    """The salt file is missing, malformed or belongs to another database."""
+
+
+def _open_private(path: str, flags: int) -> int:
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    os.fchmod(fd, 0o600)  # the file may already exist with looser permissions
+    return fd
+
+
+def _create_key(path: str) -> None:
+    """Write a temp file and link it into place, so no reader ever sees a partial key."""
+    tmp = f"{path}.{secrets.token_hex(8)}"
+    try:
+        with os.fdopen(_open_private(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as f:
+            f.write(secrets.token_bytes(32))
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp, path)
+    except FileExistsError:
+        pass  # another process created it first; use theirs
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _load_salt(path: str, create: bool) -> bytes:
+    if create:
+        _create_key(path)
+    try:
+        with os.fdopen(_open_private(path, os.O_RDONLY), "rb") as f:
+            salt = f.read()
+    except FileNotFoundError:
+        raise KeyFileError(f"missing key file {path}") from None
+    if len(salt) != 32:
+        raise KeyFileError(f"malformed key file {path}")
+    return salt
+
+
 class TaintStore:
     def __init__(self, path: str):
         if path != ":memory:":
-            os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))  # salt + hashes: owner only
+            os.close(_open_private(path, os.O_CREAT | os.O_RDWR))
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.executescript(SCHEMA)
-        row = self.db.execute("SELECT v FROM meta WHERE k = 'salt'").fetchone()
-        if row is None:
-            self.db.execute("INSERT INTO meta VALUES ('salt', ?)", (secrets.token_bytes(32),))
-            self.db.commit()
-            row = self.db.execute("SELECT v FROM meta WHERE k = 'salt'").fetchone()
-        self.salt = row[0]
+        try:
+            self._bind_key(path)
+        except Exception:
+            self.db.close()
+            raise
         self.lock = threading.Lock()  # daemon handler threads share one connection
 
+    def _bind_key(self, path: str) -> None:
+        row = self.db.execute("SELECT v FROM meta WHERE k = 'key_check'").fetchone()
+        has_rows = self.db.execute("SELECT 1 FROM taint LIMIT 1").fetchone() is not None
+        if row is None and has_rows:
+            raise KeyFileError("database has taint rows but no key check")
+        self.salt = (
+            secrets.token_bytes(32)
+            if path == ":memory:"
+            else _load_salt(path + ".key", create=row is None)
+        )
+        check = self._h("herkoz key check")
+        if row is None:
+            self.db.execute("INSERT OR IGNORE INTO meta VALUES ('key_check', ?)", (check,))
+            self.db.commit()
+            row = self.db.execute("SELECT v FROM meta WHERE k = 'key_check'").fetchone()
+        if not hmac.compare_digest(row[0], check):
+            raise KeyFileError("key file does not belong to this database")
+
     def _h(self, value: str) -> bytes:
-        return hmac.new(self.salt, value.encode(), hashlib.sha256).digest()[:16]
+        data = value.encode("utf-8", "surrogatepass")
+        return hmac.new(self.salt, data, hashlib.sha256).digest()[:16]
 
     def record(
         self, session_id: str, tool_use_id: str, label: Label, fps: set[Fingerprint]
     ) -> None:
         rows = []
         for fp in fps:
-            values = {fp.value} | (stored_windows(fp.value) if fp.kind == "secret" else set())
+            values = {fp.value} | (shingles(fp.value) if fp.kind == "secret" else set())
             rows += [
                 (session_id, self._h(v), fp.kind, label.trust, label.source, tool_use_id)
                 for v in values

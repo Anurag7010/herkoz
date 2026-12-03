@@ -8,6 +8,8 @@ dist/
 .env
 *.sqlite
 *.db
+*.db.key*
+*.db-*
 
 # Claude Code
 .claude/settings.local.json
