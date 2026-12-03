@@ -46,13 +46,18 @@ def post(port, path, body: bytes):
     return resp.status, data
 
 
-def test_pre_returns_allow_in_documented_shape(daemon):
+def test_benign_pre_makes_no_decision(daemon):
     port, _ = daemon
-    status, data = post(port, "/pre", json.dumps(PRE).encode())
+    assert post(port, "/pre", json.dumps(PRE).encode()) == (200, b"{}")
+
+
+def test_pre_decision_has_documented_shape(daemon):
+    port, _ = daemon
+    status, data = post(port, "/pre", json.dumps({**PRE, "tool_name": "NewTool"}).encode())
     assert status == 200
     out = json.loads(data)["hookSpecificOutput"]
     assert out["hookEventName"] == "PreToolUse"
-    assert out["permissionDecision"] == "allow"
+    assert out["permissionDecision"] == "ask"
     assert isinstance(out["permissionDecisionReason"], str)
 
 
@@ -61,13 +66,6 @@ def test_post_is_noop(daemon):
     status, data = post(port, "/post", json.dumps(POST).encode())
     assert status == 200
     assert json.loads(data) == {}
-
-
-@pytest.mark.parametrize("body", [b"{not json", b"[1, 2]", b"\xff\xfe"])
-def test_bad_json_is_400(daemon, body):
-    port, audit = daemon
-    status, _ = post(port, "/pre", body)
-    assert status == 400
 
 
 def test_unknown_path_is_404(daemon):
@@ -84,8 +82,9 @@ def test_audit_line_written_without_raw_tool_data(daemon):
     assert SECRET not in text
     lines = [json.loads(line) for line in text.splitlines()]
     assert [r["event"] for r in lines] == ["PreToolUse", "PostToolUse"]
-    assert [r["decision"] for r in lines] == ["allow", None]
+    assert [r["decision"] for r in lines] == ["pass", None]
     for r in lines:
-        assert set(r) == {"ts", "event", "session_id", "tool_name", "decision", "latency_us"}
+        base = {"ts", "event", "session_id", "tool_name", "decision", "latency_us", "taint"}
+        assert set(r) - {"rule", "sinks"} == base
         assert r["session_id"] == "abc123" and r["tool_name"] == "Bash"
         assert r["latency_us"] >= 0

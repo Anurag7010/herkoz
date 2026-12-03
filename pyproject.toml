@@ -3,7 +3,9 @@ name = "herkoz"
 version = "0.0.1"
 description = "Provenance-aware tool-call firewall for coding agents"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pyyaml>=6",
+]
 
 [project.scripts]
 herkozd = "herkoz.daemon:main"

@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS taint (
     source TEXT NOT NULL, tool_use_id TEXT NOT NULL,
     PRIMARY KEY (session_id, h, tool_use_id)
 );
+CREATE TABLE IF NOT EXISTS denied (
+    session_id TEXT NOT NULL, h BLOB NOT NULL, PRIMARY KEY (session_id, h)
+);
+CREATE TABLE IF NOT EXISTS degraded (session_id TEXT PRIMARY KEY);
 """
 CHUNK = 500  # stays under SQLite's bound-parameter limit
 
@@ -91,9 +95,12 @@ class TaintStore:
 
     def _bind_key(self, path: str) -> None:
         row = self.db.execute("SELECT v FROM meta WHERE k = 'key_check'").fetchone()
-        has_rows = self.db.execute("SELECT 1 FROM taint LIMIT 1").fetchone() is not None
+        has_rows = (
+            self.db.execute("SELECT 1 FROM taint UNION ALL SELECT 1 FROM denied LIMIT 1").fetchone()
+            is not None
+        )
         if row is None and has_rows:
-            raise KeyFileError("database has taint rows but no key check")
+            raise KeyFileError("database has hashed rows but no key check")
         self.salt = (
             secrets.token_bytes(32)
             if path == ":memory:"
@@ -138,6 +145,30 @@ class TaintStore:
             with self.lock:
                 out |= {Hit(*r) for r in self.db.execute(q, (session_id, *part))}
         return out
+
+    def deny(self, session_id: str, resources: frozenset[str]) -> None:
+        """Remember the resources (see herkoz.sinks) of a denied call, hashed."""
+        rows = [(session_id, self._h("denied\0" + r)) for r in resources]
+        with self.lock:
+            self.db.executemany("INSERT OR IGNORE INTO denied VALUES (?, ?)", rows)
+            self.db.commit()
+
+    def is_denied(self, session_id: str, resources: frozenset[str]) -> bool:
+        with self.lock:
+            q = "SELECT h FROM denied WHERE session_id = ?"
+            stored = {r[0] for r in self.db.execute(q, (session_id,))}
+        return bool(stored) and any(self._h("denied\0" + r) in stored for r in resources)
+
+    def mark_degraded(self, session_id: str) -> None:
+        """Tracking is incomplete for this session, so its sink calls cannot be vouched for."""
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO degraded VALUES (?)", (session_id,))
+            self.db.commit()
+
+    def is_degraded(self, session_id: str) -> bool:
+        with self.lock:
+            q = "SELECT 1 FROM degraded WHERE session_id = ?"
+            return self.db.execute(q, (session_id,)).fetchone() is not None
 
     def close(self) -> None:
         self.db.close()
