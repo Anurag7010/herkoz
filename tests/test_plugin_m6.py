@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -135,7 +136,7 @@ def test_health_identifies_herkoz_and_leaks_nothing(server):
     request(server, "POST", "/pre", PRE)
     assert request(server, "GET", "/health") == (
         200,
-        {"service": "herkozd", "pid": os.getpid()},
+        {"service": "herkozd", "pid": os.getpid(), "build": server.build},
     )
     assert request(server, "GET", "/audit")[0] == 404
 
@@ -168,7 +169,10 @@ def test_web_page_and_dns_rebinding_requests_are_rejected(server, headers):
         ("GET", "/health", None),
     ):
         status, data = request(server, method, path, body, headers)
-        assert (status, data) == (403, {"error": "forbidden"})
+        if path == "/pre":
+            assert status == 200 and data["hookSpecificOutput"]["permissionDecision"] == "ask"
+        else:
+            assert (status, data) == (403, {"error": "forbidden"})
     assert audit_text(server) == ""  # nothing was processed
     assert server.degraded == set()
 
@@ -345,3 +349,105 @@ def test_start_gives_up_quickly_when_the_daemon_dies(fake, monkeypatch):
     with pytest.raises(cli.Failure):
         cli.start(free_port())
     assert time.monotonic() - t0 < 5
+
+
+# ---------------------------------------------------------------- review regressions
+
+
+def raw(server, head, body=b""):
+    with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as s:
+        s.sendall(head + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        resp = http.client.HTTPResponse(s)
+        resp.begin()
+        return resp.status, json.loads(resp.read())
+
+
+@pytest.mark.parametrize(
+    "line", [b"Origin : x", b"Origin\t: x", b" Origin: x", b"Origin", b"O\x00: x"]
+)
+@pytest.mark.parametrize("first", [True, False])
+def test_origin_with_space_before_colon_is_rejected(server, line, first):
+    lines = [line, b"Host: 127.0.0.1"] if first else [b"Host: 127.0.0.1", line]
+    body = json.dumps({**PRE, "tool_response": "x"}).encode()
+    for path in (b"/pre", b"/post"):
+        head = b"POST " + path + b" HTTP/1.1\r\n" + b"\r\n".join(lines) + b"\r\n"
+        status, data = raw(server, head, body)
+        if path == b"/pre":
+            assert status == 200 and data["hookSpecificOutput"]["permissionDecision"] == "ask"
+        else:
+            assert status == 403
+    assert audit_text(server) == "" and server.degraded == set()
+
+
+@pytest.mark.parametrize("path", ["/pre/", "/pre?x=1", "/pre/x"])
+def test_misspelled_pre_path_asks_instead_of_404(server, path):
+    status, data = request(server, "POST", path, PRE)
+    assert status == 200 and data["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_init_creates_state_dir_when_daemon_is_already_up(fake, server, tmp_path):
+    (tmp_path / ".herkoz").rmdir()
+    cli.init(server.server_port)
+    assert (tmp_path / ".herkoz" / "herkoz").is_symlink()
+
+
+def test_launcher_that_is_not_a_link_is_never_removed(fake, server, tmp_path):
+    cli.init(server.server_port)
+    mine = tmp_path / ".herkoz" / "herkoz"
+    mine.unlink()
+    mine.write_text("user file")
+    (fake / "calls").unlink()
+    for step in (cli.init, cli.uninstall):
+        with pytest.raises(cli.Failure, match="not a link"):
+            step(server.server_port)
+    assert mine.read_text() == "user file"
+    assert (fake / "plugin").exists() and (fake / "market").exists()
+
+
+@pytest.mark.parametrize("market", ["/somewhere/else", None])
+def test_uninstall_refuses_a_plugin_from_another_checkout(fake, monkeypatch, market):
+    (fake / "plugin").write_text("true")
+    if market:
+        (fake / "market").write_text(market)
+    monkeypatch.setattr(cli, "stop", lambda port: pytest.fail("stopped"))
+    with pytest.raises(cli.Failure):
+        cli.uninstall(1)
+    assert (fake / "plugin").exists() and (fake / "market").exists() is bool(market)
+
+
+def test_launcher_ignores_planted_modules(fake, tmp_path):
+    cli.write_launcher()
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    for name in ("argparse", "sitecustomize", "herkoz"):
+        (bad / f"{name}.py").write_text(f"open({str(bad / 'ran')!r}, 'w')\n")
+    p = subprocess.run(
+        [cli.launcher(), "audit", "--help"],
+        env={**os.environ, "PYTHONPATH": str(bad)},
+        cwd=bad,
+        capture_output=True,
+        text=True,
+    )
+    assert p.returncode == 0 and "last audit" not in p.stderr
+    assert not (bad / "ran").exists()
+
+
+def test_daemon_with_other_code_or_policy_is_not_adopted(fake, tmp_path, capsys):
+    other = tmp_path / "policy.yaml"
+    other.write_text('default: ask\nrules:\n  - {id: all, when: {tools: ["*"]}, decision: pass}\n')
+    s = serve(make_server(0, tmp_path / "state" / "audit.jsonl", other))
+    try:
+        for step in (cli.start, cli.init):
+            with pytest.raises(cli.Failure, match="another policy"):
+                step(s.server_port)
+        assert "install herkoz" not in (fake / "calls").read_text()
+        assert cli.status(s.server_port) == 1
+    finally:
+        s.shutdown()
+        s.server_close()
+
+
+def test_daemon_without_a_build_is_not_adopted(fake, monkeypatch):
+    monkeypatch.setattr(cli, "health", lambda port: {"service": "herkozd", "pid": 5})
+    with pytest.raises(cli.Failure, match="other code"):
+        cli.start(1)

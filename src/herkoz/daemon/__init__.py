@@ -2,7 +2,7 @@
 
 /pre decides from taint hits, sinks and policy; /post labels the result and records fingerprints.
 A benign call gets an empty object (no decision), so Claude Code's own prompts still apply. Every
-failure answers 2xx `ask`: a non-2xx reply would let the call through.
+/pre failure answers 2xx `ask`: a non-2xx reply may let the call through.
 
 Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-12-03):
 - `type: "http"` hooks POST the hook's JSON input with Content-Type application/json and read
@@ -13,7 +13,7 @@ Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-12-03):
   "permissionDecision": "allow"|"deny"|"ask"|"defer", "permissionDecisionReason": str}}.
 - PostToolUse no-op: {}.
 
-Observed on Claude Code 2.1.335, 2026-12-03 (plugin HTTP hooks, key names and types only):
+Observed in one session on Claude Code 2.1.335, 2026-12-03 (key names and types only):
 - `*` and a missing matcher both fired for every tool seen: Read, Edit, Write, Bash, Agent,
   ToolSearch. Not observed: WebFetch, WebSearch, MCP tools.
 - Subagent calls fire the same hooks with the parent session_id plus agent_id / agent_type.
@@ -24,6 +24,7 @@ Observed on Claude Code 2.1.335, 2026-12-03 (plugin HTTP hooks, key names and ty
 - PostToolUseFailure has `error` (string) and is_interrupt, and no tool_response.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -49,6 +50,20 @@ BLOB = re.compile(
 )  # an image in a non-secret result
 LOOPBACK_HOST = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?", re.I)
 ALL_SESSIONS = ""  # degraded mark used when the session of a bad /post is unknown
+
+
+def build_id(policy_path: Path) -> str:
+    """Identifies code plus policy, so a daemon running something else is not adopted."""
+    h = hashlib.sha256()
+    for path in [*sorted(Path(__file__).resolve().parents[1].rglob("*.py")), policy_path]:
+        h.update(hashlib.sha256(Path(path).read_bytes()).digest())
+    return h.hexdigest()[:16]
+
+
+def _hook(path: str) -> str:
+    """`pre` or `post` when the path is a hook path, however misspelled (`/pre/`, `/pre?x`)."""
+    first = path.lstrip("/").replace("?", "/").split("/")[0]
+    return first if first in ("pre", "post") else ""
 
 
 def pre_decision(decision: str, reason: str) -> dict:
@@ -125,13 +140,19 @@ class Handler(BaseHTTPRequestHandler):
         hosts = self.headers.get_all("Host") or []
         return (
             "Origin" not in self.headers
+            # A malformed line such as `Origin : x` ends header parsing: judge nothing after it.
+            and not self.headers.defects
+            and not self.headers.get_payload()
             and len(hosts) == 1
             and LOOPBACK_HOST.fullmatch(hosts[0].strip()) is not None
         )
 
     def _reject(self) -> None:
         self.close_connection = True  # the body is never read
-        self._reply(403, {"error": "forbidden"})
+        if _hook(self.path) == "pre":  # a non-2xx reply may let the call through
+            self._reply(200, pre_decision("ask", "herkoz rejected this request"))
+        else:
+            self._reply(403, {"error": "forbidden"})
         if self.command == "POST":
             self._drain()
 
@@ -141,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path != "/health":
             self._reply(404, {"error": "not found"})
         else:
-            self._reply(200, {"service": SERVICE, "pid": os.getpid()})
+            self._reply(200, {"service": SERVICE, "pid": os.getpid(), "build": self.server.build})
 
     def do_POST(self):
         t0 = time.perf_counter_ns()
@@ -149,6 +170,9 @@ class Handler(BaseHTTPRequestHandler):
             self._reject()
             return
         if self.path not in ("/pre", "/post"):
+            if _hook(self.path) == "pre":
+                self._reject()
+                return
             self._reply(404, {"error": "not found"})
             return
         payload, keep = {}, self.close_connection
@@ -200,6 +224,7 @@ class HerkozServer(ThreadingHTTPServer):
     request_queue_size = 128  # default 5 resets bursts of parallel calls, which fails open
 
     def __init__(self, port: int, audit_path: Path, db_path: Path, policy_path: Path):
+        self.build = build_id(policy_path)
         self.policy = policy.load(policy_path)  # invalid policy: refuse to start
         self.audit = AuditLog(audit_path)
         self.store = TaintStore(str(db_path))

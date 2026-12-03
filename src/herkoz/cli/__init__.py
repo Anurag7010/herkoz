@@ -1,4 +1,4 @@
-"""herkoz CLI: init / init --uninstall, start, status, audit.
+"""herkoz CLI: init / init --uninstall, start, stop, status, audit.
 
 Claude Code's own settings are only ever changed through `claude plugin` commands. The plugin talks
 to the fixed DEFAULT_PORT, so this CLI does too: HERKOZ_PORT only affects a hand-run `herkozd`.
@@ -9,17 +9,20 @@ import http.client
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from herkoz.daemon import DEFAULT_PORT, SERVICE
+from herkoz import policy
+from herkoz.daemon import DEFAULT_PORT, SERVICE, build_id
 
 MIN_CLAUDE = (2, 1, 295)  # older versions ignore onFailure "block" and would fail open
 PLUGIN, MARKETPLACE = "herkoz@herkoz", "herkoz"
 ROOT = Path(__file__).resolve().parents[3]  # the checkout: its marketplace.json ships the plugin
+RUN = "import sys; from herkoz.cli import main; sys.exit(main())"
 DAEMON = "from herkoz.daemon import main; main()"
 START_TIMEOUT = 10.0
 
@@ -56,10 +59,35 @@ def health(port: int = DEFAULT_PORT) -> dict | None:
     return found if found and found.get("service") == SERVICE else None
 
 
+def _check_launcher() -> None:
+    if launcher().exists() and not launcher().is_symlink():
+        raise Failure(f"{launcher()} is not a link made by herkoz; move it away first")
+
+
+def write_launcher() -> None:
+    _check_launcher()
+    # -I must be on the command line: PYTHONPATH can replace modules Python loads at start-up.
+    script = Path(sys.executable).with_name("herkoz-launch")
+    run = shlex.join([sys.executable, "-I", "-c", RUN])
+    script.write_text(f'#!/bin/sh\nexec {run} "$@"\n')
+    script.chmod(0o755)
+    launcher().unlink(missing_ok=True)
+    launcher().symlink_to(script)
+
+
+def _current(found: dict, port: int) -> bool:
+    if found.get("build") != build_id(policy.DEFAULT):
+        raise Failure(
+            f"the daemon on 127.0.0.1:{port} runs other code or another policy; "
+            "stop it first (`herkoz stop`)"
+        )
+    return True
+
+
 def start(port: int = DEFAULT_PORT) -> None:
-    if health(port):
-        return
     state_dir().mkdir(mode=0o700, exist_ok=True)
+    if (found := health(port)) and _current(found, port):
+        return
     # A project can set env vars for its session: it must not choose the policy or the log.
     env = {k: v for k, v in os.environ.items() if not k.startswith("HERKOZ_")}
     env["HERKOZ_PORT"] = str(port)
@@ -75,7 +103,9 @@ def start(port: int = DEFAULT_PORT) -> None:
         )
     deadline = time.monotonic() + START_TIMEOUT
     while time.monotonic() < deadline:
-        if health(port):  # ours, or one a parallel session started first
+        if (found := health(port)) and _current(
+            found, port
+        ):  # ours, or one a parallel session started first
             return
         if proc.poll() is not None:  # a parallel start may hold the port and still be coming up
             deadline = min(deadline, time.monotonic() + 1)
@@ -141,6 +171,16 @@ def _marketplace() -> dict | None:
     return next((m for m in found if m.get("name") == MARKETPLACE), None)
 
 
+def _marketplace_is_ours() -> bool:
+    found = _marketplace()
+    if found and Path(str(found.get("path"))).resolve() != ROOT:
+        raise Failure(
+            f"marketplace '{MARKETPLACE}' points at {found.get('path')}, not this checkout; "
+            "run `herkoz init --uninstall` there, or `claude plugin marketplace remove herkoz`"
+        )
+    return found is not None
+
+
 def check_version() -> None:
     text = _claude("--version")
     m = re.match(r"(\d+)\.(\d+)\.(\d+)", text)
@@ -173,19 +213,12 @@ def init(port: int = DEFAULT_PORT) -> None:
     check_version()
     if not (ROOT / ".claude-plugin" / "marketplace.json").is_file():
         raise Failure("no plugin found: run `uv run herkoz init` from a checkout of the repo")
-    if (found := _marketplace()) and Path(str(found.get("path"))).resolve() != ROOT:
-        raise Failure(
-            f"marketplace '{MARKETPLACE}' already points at {found.get('path')}; "
-            "run `herkoz init --uninstall` first"
-        )
+    _marketplace_is_ours()
+    _check_launcher()
     # Daemon before plugin: the plugin blocks every call while the daemon is down.
     start(port)
     verify(port)
-    target = Path(sys.executable).with_name("herkoz")
-    if not target.is_file():
-        raise Failure(f"{target} does not exist")
-    launcher().unlink(missing_ok=True)
-    launcher().symlink_to(target)
+    write_launcher()
     _claude("plugin", "marketplace", "add", str(ROOT))
     _claude("plugin", "install", PLUGIN)
     if not (_plugin() or {}).get("enabled"):
@@ -198,10 +231,16 @@ def init(port: int = DEFAULT_PORT) -> None:
 
 
 def uninstall(port: int = DEFAULT_PORT) -> None:
+    ours, plugin = _marketplace_is_ours(), _plugin()
+    if plugin and not ours:
+        raise Failure(
+            f"cannot tell where {PLUGIN} came from; run `claude plugin uninstall` by hand"
+        )
+    _check_launcher()
     # Plugin first: if this fails, the daemon must stay up.
-    if _plugin():
+    if plugin:
         _claude("plugin", "uninstall", PLUGIN)
-    if _marketplace():
+    if ours:
         _claude("plugin", "marketplace", "remove", MARKETPLACE)
     launcher().unlink(missing_ok=True)
     stop(port)
@@ -210,7 +249,12 @@ def uninstall(port: int = DEFAULT_PORT) -> None:
 
 def status(port: int = DEFAULT_PORT) -> int:
     up = health(port)
-    print(f"daemon: {'up on' if up else 'DOWN on'} 127.0.0.1:{port}")
+    current = False
+    try:
+        current = bool(up) and _current(up, port)
+        print(f"daemon: {'up on' if up else 'DOWN on'} 127.0.0.1:{port}")
+    except Failure as e:
+        print(f"daemon: {e}")
     try:
         plugin = _plugin()
         state = "not installed" if not plugin else "DISABLED"
@@ -219,7 +263,7 @@ def status(port: int = DEFAULT_PORT) -> int:
     except Failure as e:
         state = f"unknown ({e})"
     print(f"plugin: {state}")
-    return 0 if up and state == "enabled" else 1
+    return 0 if current and state == "enabled" else 1
 
 
 def audit(n: int) -> int:
@@ -249,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("init", help="start the daemon and install the Claude Code plugin")
     p.add_argument("--uninstall", action="store_true", help="undo init (logs are kept)")
     sub.add_parser("start", help="start the daemon if it is down")
+    sub.add_parser("stop", help="stop the daemon (the plugin then blocks every call)")
     sub.add_parser("status", help="show daemon and plugin state")
     p = sub.add_parser("audit", help="show the last audit lines")
     p.add_argument("-n", type=_count, default=20)
@@ -258,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
             uninstall() if args.uninstall else init()
         elif args.cmd == "start":
             start()
+        elif args.cmd == "stop":
+            print("stopped" if stop() else "the daemon was not running")
         elif args.cmd == "status":
             return status()
         else:
