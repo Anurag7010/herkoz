@@ -47,7 +47,8 @@ class Label:
 def normalise_path(path: str, cwd: str) -> str:
     """Absolute, `~`-expanded, `..`-collapsed path. String-only: symlinks are not resolved."""
     path = path.replace("\0", "")  # expanduser raises on NUL
-    return posixpath.normpath(posixpath.join(cwd, os.path.expanduser(path)))
+    full = posixpath.normpath(posixpath.join(cwd, os.path.expanduser(path)))
+    return "/" + full.lstrip("/") if full.startswith("/") else full  # normpath keeps a leading //
 
 
 def is_secret_path(path: str) -> bool:
@@ -78,7 +79,7 @@ def _bash_label(command: str, cwd: str) -> Label:
     tokens = _bash_tokens(command)
     for tok in tokens:
         if is_secret_path(tok):
-            return Label(f"Bash:{normalise_path(tok, cwd)}", SECRET)
+            return Label("Bash:secret-path", SECRET)  # never the raw token: it is stored
     # Check each pipeline/list segment, so `cd x && printenv` is caught too.
     segments = " ".join("\n" if t in SEPARATORS else t for t in tokens).split("\n")
     if any(SECRET_CMD.match(s.strip()) for s in segments):
@@ -93,7 +94,7 @@ def label(tool_name: str, tool_input, cwd: str, trusted_mcp: frozenset[str] = fr
         return Label(str(tool_name), UNTRUSTED)
     if tool_name == "Read":
         path = normalise_path(str(tool_input.get("file_path", "")), cwd)
-        return Label(f"Read:{path}", SECRET if is_secret_path(path) else TRUSTED)
+        return Label("Read", SECRET if is_secret_path(path) else TRUSTED)
     if tool_name in SHELL_TOOLS:
         return _bash_label(str(tool_input.get("command", "")), cwd)
     if tool_name == "Grep":

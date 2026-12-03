@@ -28,12 +28,23 @@ TOKEN = re.compile(r"[A-Za-z0-9+/_\-.]{20,}={0,2}")  # "=" only as base64 paddin
 HEX = re.compile(r"[0-9a-fA-F]+")
 # KEY=VALUE, KEY: VALUE, and quoted JSON/YAML keys ("password": "...").
 KV = re.compile(
-    r"""^[ \t]*(?:export[ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[=:](.*)$""", re.M
+    r"""^[ \t]*(?:-[ \t]+)?(?:export[ \t]+|declare[ \t]+-x[ \t]+)?["']?"""
+    r"""([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*([=:])(.*)$""",
+    re.M,
 )
 SECRET_KEY = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|AUTH(?!OR(?!I))|CRED|PRIVATE|DSN", re.I)
 URL = re.compile(r"https?://[^\s'\"<>`]+")
 EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 PATH = re.compile(r"(?:~|\.{1,2})?/[\w.\-/]+")
+NETRC = re.compile(r"\blogin\s{1,20}\S{1,200}\s{1,20}password\s{1,20}(\S+)", re.I)
+PGPASS = re.compile(r"^[^:\s]{1,200}:(?:\d{1,5}|\*):[^:\s]{1,200}:[^:\s]{1,200}:(\S+)$", re.M)
+# Values too common to block on, and code such as `token = request.headers`.
+COMMON = set(
+    "password postgres changeme default example localhost development production staging "
+    "disabled enabled required optional secret string undefined".split()
+)
+CODE = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)+")
+WORDY = re.compile(r"[A-Za-z]*\d{0,5}")
 PATH_KEY = re.compile(r"(PATH|FILE|DIR|SOCK|^(OLD)?PWD)$", re.I)
 # Settings about a secret (AUTH_HOST=localhost, TOKEN_TTL=disabled) are not secret themselves.
 PLAIN_KEY = re.compile(
@@ -54,10 +65,16 @@ def entropy(s: str) -> float:
     return -sum(c / n * math.log2(c / n) for c in Counter(s).values())
 
 
+def _wordy(text: str) -> bool:
+    return all(WORDY.fullmatch(p) for p in re.split(r"[/_.\-: ]", text))
+
+
 def looks_random(tok: str) -> bool:
     # Pure hex (git SHAs, digests) is excluded: too common in benign output.
     return (
         len(tok) >= 20
+        # Paths, branches and file names: every part is a word, a number or like v2.
+        and not _wordy(tok)
         and not HEX.fullmatch(tok)
         and any(c.isdigit() for c in tok)
         and any(c.isalpha() for c in tok)
@@ -80,7 +97,10 @@ def _kv_value(raw: str) -> str:
 
 
 def _is_path_setting(key: str, val: str) -> bool:
-    return bool(PATH_KEY.search(key) and PATH.fullmatch(val))  # SSH_KEY_PATH=/home/me/a.pem
+    # SSH_KEY_PATH=/home/me/a.pem, PATH=/bin:/usr/bin, GIT_ASKPASS=/usr/lib/git/ask.sh
+    if PATH_KEY.search(key) and all(PATH.fullmatch(p) for p in val.split(":")):
+        return True
+    return val.startswith("/") and val.count("/") > 1 and _wordy(val)
 
 
 def _kv_secrets(key: str, val: str) -> set[str]:
@@ -90,7 +110,7 @@ def _kv_secrets(key: str, val: str) -> set[str]:
         except ValueError:
             pw = None
         return {pw} if pw and len(pw) >= MIN_SECRET else set()
-    if _is_path_setting(key, val):
+    if _is_path_setting(key, val) or val.lower() in COMMON:
         return set()
     if len(val) >= MIN_SECRET and (
         looks_random(val) or (SECRET_KEY.search(key) and not PLAIN_KEY.search(key))
@@ -124,8 +144,15 @@ def extract(text: str, trust: str) -> set[Fingerprint]:
     out = {Fingerprint("secret", m[0]) for m in PREFIXED.finditer(text)}
     out |= {Fingerprint("secret", b) for b in _pem_bodies(text)}
     if trust == "secret":
-        pairs = [(key, _kv_value(raw)) for key, raw in KV.findall(text)]
-        paths = {val for key, val in pairs if _is_path_setting(key, val)}
+        pairs = [
+            (key, _kv_value(raw))
+            for key, sep, raw in KV.findall(text)
+            # `token = request.headers` is code; `PASSWORD=Winter.Hunter` is not.
+            if not (sep == "=" and raw[:1] == " " and CODE.fullmatch(raw.strip()))
+        ]
+        paths = {p for k, val in pairs if _is_path_setting(k, val) for p in val.split(":")}
+        plain = NETRC.findall(text) + PGPASS.findall(text)
+        out |= {Fingerprint("secret", v) for p in plain for v in _kv_secrets("password", p)}
         tokens = set(TOKEN.findall(text)) - paths
         out |= {Fingerprint("secret", t) for t in tokens if looks_random(t)}
         for key, val in pairs:

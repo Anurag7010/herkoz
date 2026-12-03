@@ -5,8 +5,9 @@ String checks only; nothing is executed and the filesystem is not read. Commands
 over-approximated: any word naming a network program counts, wherever it stands. On its own an
 egress match decides nothing, so a spurious one costs nothing without taint.
 
-shortcut: no shell evaluation, so a name assembled at run time (base64 -d | sh, a=cur; ${a}l) and
-symlinks or copies of a denied file are missed; upgrade when traces (M9) show they matter.
+shortcut: no shell evaluation, so a name assembled at run time (base64 -d | sh, a=cur; ${a}l, brace
+expansion), symlinks or copies of a denied file, globs outside SECRET_NAMES and recursive reads of
+a denied file's directory are missed; upgrade when traces (M9) show they matter.
 """
 
 import posixpath
@@ -33,25 +34,39 @@ PATH_FIELDS = {
 NET = set(
     "curl wget nc ncat netcat socat telnet ssh scp sftp rsync ftp xh httpie aria2c dig nslookup "
     "openssl sendmail mail gh aws gsutil gcloud az rclone twine ngrok docker podman "
-    "ping host busybox mosquitto_pub "
-    "Invoke-WebRequest Invoke-RestMethod iwr irm".split()
+    "ping host busybox mosquitto_pub http https lynx w3m "
+    "invoke-webrequest invoke-restmethod iwr irm".split()
 )
 NET_CODE = re.compile(
     r"/dev/(tcp|udp)/|://|require\(['\"](node:)?(https?|net|dns)['\"]|IO::Socket|net/http"
-    r"|file_get_contents|\b(urllib|requests|httpx|aiohttp|socket|smtplib|axios|fetch"
+    r"|file_get_contents|-rsocket|\b(urllib|requests|httpx|aiohttp|socket|smtplib|ftplib|telnetlib|imaplib|poplib|axios|fetch"
     r"|XMLHttpRequest|Net::HTTP|LWP|fsockopen|http\.client|net\.connect)\b"
 )
-GIT_NET = {"push", "fetch", "pull", "clone", "ls-remote", "send-email", "submodule"}
+GIT_NET = {"push", "fetch", "pull", "clone", "ls-remote", "send-email", "submodule", "remote"}
 PUBLISH = {("npm", "publish"), ("pnpm", "publish"), ("yarn", "publish"), ("uv", "publish")}
-WRITERS = set("tee cp mv rm ln install dd touch mkdir rmdir chmod chown truncate".split())
+WRITERS = set(
+    "rsync scp clone tee cp mv rm ln install dd touch mkdir rmdir chmod chown truncate".split()
+)
 WORD = re.compile(r"[^\s'\"`$(){}\[\]<>|&;,=@:!]+")
 REDIRECT = re.compile(r">[|&]?[ \t]*['\"]?([^\s'\"`(){}<>|&;]+)")
-CD = re.compile(r"\b(?:cd|pushd)\s+([^\s;&|)]+)")
+FETCHERS = set("curl wget tar unzip aria2c".split())
+OUT_FLAG = re.compile(
+    r"\s(?:-[a-zA-Z]{0,6}[oOPCd]|--(?:output|output-dir|output-document|directory"
+    r"|directory-prefix))[ =]?['\"]?([~/.][^\s'\"();&|]*)"
+)
+CD = re.compile(
+    r"(?:\b(?:cd|pushd)(?:\s+-[^\s/]*)*\s+|\s(?:-C|--chdir|--directory)[ =]\s{0,9})([^\s;&|()<>]+)"
+)
 URL = re.compile(r"https?://[^\s'\"<>`]+", re.I)
 DOMAIN = re.compile(r"[\w-]{1,63}(?:\.[\w-]{1,63}){1,10}(?::\d+)?(?:[/?]|$)")
+REMOTE = re.compile(r"(?<![\w.@-])[\w.@-]{1,200}:[/~]\S*")
+TILDE_PWD = re.compile(r"(?<![^\s=:'\"])~\+")
 HOME = re.compile(r"\$(?:HOME\b|\{HOME\})")
 PWD = re.compile(r"\$(?:PWD\b|\{PWD\})")
-MAX_CDS = 4
+MAX_CDS = 16
+MAX_CHARS = 8_000_000  # of path text built from words x directories
+MAX_TEXT = 256 * 1024
+LOOPBACK = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 MAX_WORD = 4096
 # A glob is matched against these names, because its expansion cannot be hashed.
 GLOB = re.compile(r"[*?\[]")
@@ -68,6 +83,9 @@ class Analysis:
     resources: frozenset[str]  # everything the call may touch, checked against past denials
     to_deny: frozenset[str]  # the part worth remembering if this call is denied
     secret_path: bool
+
+
+UNKNOWN = Analysis(frozenset({"egress", "write_outside"}), frozenset(), frozenset(), True)
 
 
 def _glob_names(word: str) -> set[str]:
@@ -88,10 +106,24 @@ def _url_key(word: str) -> str | None:
         word = "http://" + word
     try:
         parts = urlsplit(word)
-        host = parts.hostname
+        host, port = parts.hostname, parts.port
     except ValueError:
         return None
-    return f"url:{host}{parts.path.rstrip('/')}" if host else None
+    if not host:
+        return None
+    path = posixpath.normpath("/" + parts.path.lstrip("/"))
+    port_part = f":{port}" if port not in (None, 80, 443) else ""
+    return f"url:{host.rstrip('.')}{port_part}{path}".rstrip("/")
+
+
+def _secret(path: str) -> bool:
+    """A secret file, or a directory of them (~/.aws)."""
+    return is_secret_path(path) or is_secret_path(path + "/x")
+
+
+def _names_secret(word: str) -> bool:
+    """The word alone names a secret, so a `cd ~/.aws` does not make every word one."""
+    return _secret(normalise_path(word, "/"))
 
 
 def _outside(path: str, root: str) -> bool:
@@ -112,7 +144,7 @@ def _tokens(command: str) -> list[str]:
 
 def _shell_sinks(text: str, tokens: list[str], words: set[str], cwds: list[str]) -> set[str]:
     sinks = set()
-    names = {posixpath.basename(w) for w in words}
+    names = {posixpath.basename(w).lower() for w in words}
     ordered = [posixpath.basename(w) for w in WORD.findall(" ".join(tokens))]
     if (
         names & NET
@@ -125,8 +157,13 @@ def _shell_sinks(text: str, tokens: list[str], words: set[str], cwds: list[str])
     targets = {normalise_path(t, c) for t in REDIRECT.findall(text) for c in cwds}
     in_place = "sed" in names and any(t.startswith(("-i", "--in-place")) for t in tokens)
     if names & WRITERS or in_place:
-        paths = {w for w in words if w.startswith(("/", "~", "..")) or "/.." in w}
+        # The path of a URL or of host:/path is not a local path.
+        parts = (REMOTE.sub(" ", URL.sub(" ", part)) for part in (text, *tokens))
+        paths = {w for part in parts for w in WORD.findall(part)}
+        paths = {w for w in paths if w.startswith(("/", "~", "..")) or "/.." in w}
         targets |= {normalise_path(w, c) for w in paths for c in cwds} | set(cwds)
+    if names & FETCHERS:
+        targets |= {normalise_path(t, c) for t in OUT_FLAG.findall(text) for c in cwds}
     if any(_outside(t, root) for t in targets):
         sinks.add("write_outside")
     return sinks
@@ -141,19 +178,38 @@ def analyse(tool: str, tool_input: dict, cwd: str) -> Analysis:
             not words or any(_outside(normalise_path(w, cwd), cwd) for w in words)
         ):
             sinks.add("write_outside")
+        if tool == "Grep" and len(words) == 2:
+            words.add(posixpath.join(tool_input["path"], tool_input["glob"].split("/")[-1]))
         secret_words = set(words)
     else:
         command = tool_input.get("command") if tool in SHELL_TOOLS else None
         text = command if isinstance(command, str) else args_text(tool_input)
+        if len(text) > MAX_TEXT:
+            raise ValueError("input too large")
         tokens = text.split("\n")
         if tool in SHELL_TOOLS:
-            text = HOME.sub("~", PWD.sub(lambda m: cwd, text))
-            tokens = _tokens(text)
-            dirs = [m[1] for m in CD.finditer(text)]
-            for d in dirs[:MAX_CDS]:
-                cwds.append(normalise_path(d.strip("'\""), cwds[-1]))
+            text = text.replace("\\\n", "")
+            if len(text) + text.count("$") * len(cwd) + text.count("~+") * len(cwd) > MAX_TEXT:
+                raise ValueError("command too large")
+            text = HOME.sub("~", TILDE_PWD.sub(lambda m: cwd, PWD.sub(lambda m: cwd, text)))
+            # Quotes stripped too: shlex gives up on input such as `c''url # don't`.
+            tokens = _tokens(text) + re.sub(r"[\"'\\]", "", text).split()
+            here = cwd
+            for m in CD.finditer(text):
+                flag = m[0].lstrip().startswith("-")  # `git -C x` does not move the shell
+                if flag and m[1].isdigit():  # `grep -C 3`
+                    continue
+                d = normalise_path(m[1].strip("'\""), here)
+                here = here if flag else d
+                if d not in cwds:
+                    cwds.append(d)
+                if len(cwds) > MAX_CDS:
+                    raise ValueError("too many directory changes")
         # Whole tokens as well: a file name may hold spaces or separators.
         words = set(WORD.findall(text)) | {w for t in tokens for w in (t, *WORD.findall(t))}
+        size = len(cwds) * sum(map(len, words)) + len(words) * sum(map(len, cwds))
+        if size > MAX_CHARS:
+            raise ValueError("too many paths")
         url_keys = {k for u in URL.findall(text) if (k := _url_key(u))}
         if tool in SHELL_TOOLS:
             sinks = _shell_sinks(text, tokens, words, cwds)
@@ -169,16 +225,24 @@ def analyse(tool: str, tool_input: dict, cwd: str) -> Analysis:
     # casefold: the default macOS filesystem ignores case.
     paths = {w: {"path:" + normalise_path(w, c).casefold() for c in cwds} for w in words}
     resources = {p for ps in paths.values() for p in ps} | url_keys
-    keep = words
+    keep = words if tool not in ("Grep", "Glob") else {w for w in words if _names_secret(w)}
     if tool not in PATH_FIELDS:
         resources |= {k for w in words if (k := _url_key(w))}
         # README.md in a denied curl must stay readable: remember only secret-looking paths.
-        keep = {w for w in words if is_secret_path(w)}
+        keep = {w for w in words if _names_secret(w)}
+        if tool.startswith("mcp__"):  # prose may mention a file or link; only whole values count
+            keep &= set(tokens)
+            url_keys = {k for t in tokens if URL.fullmatch(t) and (k := _url_key(t))}
+        url_keys = {k for k in url_keys if k[4:].split("/")[0].split(":")[0] not in LOOPBACK}
     # A bare `*` could match anything; only a glob that spells part of a name points at a secret.
     named = {w for w in secret_words if posixpath.basename(w).strip("*?.")}
+    named = {x for w in named for x in _glob_names(w)} | secret_words
+    secret_path = any(
+        _secret(normalise_path(w, c)) for w in named if len(w) <= MAX_WORD for c in cwds
+    )
     return Analysis(
         frozenset(sinks),
         frozenset(resources),
         frozenset({p for w in keep for p in paths[w]} | url_keys),
-        any(is_secret_path(x) for w in named for x in (w, *_glob_names(w))),
+        secret_path,
     )

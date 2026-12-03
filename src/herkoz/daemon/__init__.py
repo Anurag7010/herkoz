@@ -16,6 +16,7 @@ Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-12-03):
 
 import json
 import os
+import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -24,14 +25,17 @@ from pathlib import Path
 
 from herkoz import policy
 from herkoz.fingerprint import args_text, extract
-from herkoz.labeller import TRUSTED, label
-from herkoz.sinks import analyse
+from herkoz.labeller import SECRET, TRUSTED, UNTRUSTED, Label, label
+from herkoz.sinks import PATH_FIELDS, UNKNOWN, analyse
 from herkoz.store import TaintStore
 
 DEFAULT_PORT = 8787
-MAX_BODY = 8 * 1024 * 1024  # bytes read from the socket at all
+MAX_BODY = 64 * 1024 * 1024  # bytes read from the socket at all
 PRE_LIMIT = 128 * 1024  # characters of arguments checked; more -> ask
 POST_LIMIT = 256 * 1024  # characters of a result recorded; more -> session degraded
+BLOB = re.compile(
+    r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{10000,}+={0,2}"
+)  # an image in a non-secret result
 ALL_SESSIONS = ""  # degraded mark used when the session of a bad /post is unknown
 
 
@@ -85,23 +89,38 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if not 0 <= length <= MAX_BODY:
             raise ValueError("bad body size")
-        payload = json.loads(self.rfile.read(length))
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            raise ValueError("chunked body")
+        body = self.rfile.read(length)
+        self.close_connection = keep
+        payload = json.loads(body)
         if not isinstance(payload, dict):
             raise ValueError("hook input must be a JSON object")
-        self.close_connection = keep
         return payload
+
+    def _drain(self) -> None:
+        """Discard an unread body: closing on it resets the client, which then fails open."""
+        self.connection.settimeout(0.2)
+        deadline = time.monotonic() + 5
+        try:
+            while time.monotonic() < deadline and self.rfile.read1(65536):
+                pass
+        except OSError:  # nothing more is coming
+            pass
 
     def do_POST(self):
         t0 = time.perf_counter_ns()
         if self.path not in ("/pre", "/post"):
             self._reply(404, {"error": "not found"})
             return
-        payload = {}
+        payload, keep = {}, self.close_connection
         try:
             payload = self._payload()
             result = (self.server.pre if self.path == "/pre" else self.server.post)(payload)
         except Exception as e:  # fail closed; only the type is logged, a message may hold input
             result = {"decision": None, "error": type(e).__name__}
+            if self.close_connection and not keep:
+                self._drain()
             if self.path == "/pre":
                 result |= {"decision": "ask", "reason": "herkoz could not check this call"}
             else:
@@ -151,6 +170,8 @@ class HerkozServer(ThreadingHTTPServer):
 
     def degrade(self, session_id: str) -> None:
         self.degraded.add(session_id)
+        if session_id == ALL_SESSIONS:  # memory only, so a restart clears it
+            return
         try:
             self.store.mark_degraded(session_id)
         except Exception:  # the in-memory mark still holds
@@ -158,7 +179,7 @@ class HerkozServer(ThreadingHTTPServer):
 
     def is_degraded(self, session_id: str) -> bool:
         marks = (session_id, ALL_SESSIONS)
-        return any(s in self.degraded or self.store.is_degraded(s) for s in marks)
+        return not self.degraded.isdisjoint(marks) or self.store.is_degraded(session_id)
 
     def pre(self, payload: dict) -> dict:
         sid, tool, tool_input, cwd = _fields(payload)
@@ -168,7 +189,10 @@ class HerkozServer(ThreadingHTTPServer):
         hits = self.store.hits(sid, text)
         taint = {"secret" for h in hits if h.kind == "secret"}
         taint |= {"untrusted" for h in hits if h.kind != "secret" and h.trust != TRUSTED}
-        found = analyse(tool, tool_input, cwd)
+        try:
+            found = analyse(tool, tool_input, cwd)
+        except ValueError:  # too complex to analyse: assume the worst, so a secret still denies
+            found = UNKNOWN
         rule = self.policy.decide(
             policy.Call(
                 tool=tool,
@@ -180,6 +204,8 @@ class HerkozServer(ThreadingHTTPServer):
                 secret_path=found.secret_path,
             )
         )
+        if found is UNKNOWN and rule.decision != "deny":
+            rule = policy.Rule("too-complex", {}, "ask", "the call is too complex to check")
         if rule.decision == "deny":
             try:
                 self.store.deny(sid, found.to_deny)
@@ -198,11 +224,20 @@ class HerkozServer(ThreadingHTTPServer):
         if "tool_response" not in payload and "error" not in payload:
             raise ValueError("no tool output")
         text = args_text([payload.get("tool_response"), payload.get("error")])
+        if tool not in PATH_FIELDS and len(args_text(tool_input)) > PRE_LIMIT:
+            raise ValueError("input too large")
+        lab = label(tool, tool_input, cwd)
+        untrusted = lab.trust == UNTRUSTED
+        if lab.trust != SECRET and analyse(tool, tool_input, cwd).secret_path:
+            lab = Label(f"{tool}:secret-path", SECRET)  # what /pre asks about, /post must track
+        if lab.trust != SECRET:
+            text = BLOB.sub("", text)
         if len(text) > POST_LIMIT:
             self.degrade(sid)
             text = text[:POST_LIMIT]
-        lab = label(tool, tool_input, cwd)
         fps = extract(text, lab.trust)
+        if untrusted:  # a secret-looking argument must not hide untrusted URLs
+            fps |= extract(text, UNTRUSTED)
         if lab.trust == TRUSTED:  # only its secrets matter to the policy
             fps = {f for f in fps if f.kind == "secret"}
         self.store.record(sid, str(payload.get("tool_use_id")), lab, fps)
