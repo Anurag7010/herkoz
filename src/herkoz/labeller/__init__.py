@@ -33,6 +33,7 @@ SECRET_CMD = re.compile(
 )
 SECRET_WORD = re.compile(r"api[_-]?key|token|secret|passw|private[_-]?key|credential", re.I)
 SEPARATORS = {"|", "||", "&&", ";", "&"}
+SHELL_TOOLS = {"Bash", "Monitor", "PowerShell"}
 UNTRUSTED_TOOLS = {"WebFetch", "WebSearch"}
 LOCAL_TOOLS = {"Glob", "Edit", "Write", "MultiEdit", "NotebookEdit", "TodoWrite", "LS"}
 
@@ -45,6 +46,7 @@ class Label:
 
 def normalise_path(path: str, cwd: str) -> str:
     """Absolute, `~`-expanded, `..`-collapsed path. String-only: symlinks are not resolved."""
+    path = path.replace("\0", "")  # expanduser raises on NUL
     return posixpath.normpath(posixpath.join(cwd, os.path.expanduser(path)))
 
 
@@ -92,7 +94,7 @@ def label(tool_name: str, tool_input, cwd: str, trusted_mcp: frozenset[str] = fr
     if tool_name == "Read":
         path = normalise_path(str(tool_input.get("file_path", "")), cwd)
         return Label(f"Read:{path}", SECRET if is_secret_path(path) else TRUSTED)
-    if tool_name == "Bash":
+    if tool_name in SHELL_TOOLS:
         return _bash_label(str(tool_input.get("command", "")), cwd)
     if tool_name == "Grep":
         values = _strings(tool_input)

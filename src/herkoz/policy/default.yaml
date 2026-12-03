@@ -1,0 +1,40 @@
+# Herkoz default policy. Rules run top to bottom; the first match decides.
+# decision: deny | ask | pass (no opinion: Claude Code's own prompts apply) | allow (skips prompts)
+# A rule matches when every condition under `when` holds; a list holds when any item matches.
+default: ask
+rules:
+  - id: denied-resource
+    when: {denied: true}
+    decision: deny
+    reason: this path or URL was already denied in this session
+  - id: secret-egress
+    when: {taint: [secret], sinks: [egress]}
+    decision: deny
+    reason: a secret seen earlier in this session would leave the machine
+  - id: degraded-sink
+    when: {degraded: true, sinks: [egress, write_outside]}
+    decision: ask
+    reason: earlier data could not be fully tracked
+  - id: secret-anywhere
+    when: {taint: [secret]}
+    decision: ask
+    reason: the call contains a secret seen earlier in this session
+  - id: secret-path
+    when: {secret_path: true}
+    decision: ask
+    reason: the call names a file that usually holds secrets
+  - id: untrusted-egress
+    when: {tools: [Bash, Monitor, PowerShell, "mcp__*"], taint: [untrusted], sinks: [egress]}
+    decision: ask
+    reason: a value from untrusted content is used in a call that can send data out
+  - id: write-outside
+    when: {sinks: [write_outside]}
+    decision: ask
+    reason: the call writes outside the working directory
+  # Tools not listed here fall through to `default`.
+  - id: known-tools
+    when:
+      tools: [Bash, Monitor, Read, Edit, Write, NotebookEdit, Glob, Grep, LSP, WebFetch, WebSearch,
+              "mcp__*", Agent, AskUserQuestion, EnterPlanMode, ExitPlanMode, Skill, TaskCreate,
+              TaskGet, TaskList, TaskOutput, TaskStop, TaskUpdate, TodoWrite, ToolSearch]
+    decision: pass

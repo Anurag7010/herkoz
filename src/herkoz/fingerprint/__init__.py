@@ -6,6 +6,7 @@ anyone holding the hash key, so the store keeps that key outside the database. V
 module only to be hashed by the store.
 """
 
+import json
 import math
 import re
 from collections import Counter
@@ -17,10 +18,12 @@ MIN_SECRET = 6  # shorter values ("true", "3000") would match everywhere
 
 PREFIXED = re.compile(
     r"(?<![A-Za-z0-9_-])(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}"
-    r"|sk-[A-Za-z0-9_-]{16,}|xox[abpr]-[A-Za-z0-9-]{10,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----(.+?)-----END [A-Z ]*PRIVATE KEY-----)",
-    re.S,
+    r"|sk-[A-Za-z0-9_-]{16,}|xox[abpr]-[A-Za-z0-9-]{10,})"
 )
+PEM_MARK = re.compile(r"-----(BEGIN|END) [A-Z ]{0,40}PRIVATE KEY-----")
+# Read output may number its lines ("12<TAB>text"), which would hide KEY=VALUE starts.
+LINE_NO = re.compile(r"^ {0,10}\d{1,9}(?:\t|→)", re.M)
+JSON_KV = re.compile(r'"([A-Za-z_][\w.-]{0,100})"\s{0,100}:\s{0,100}"((?:[^"\\]|\\.)*)"')
 TOKEN = re.compile(r"[A-Za-z0-9+/_\-.]{20,}={0,2}")  # "=" only as base64 padding
 HEX = re.compile(r"[0-9a-fA-F]+")
 # KEY=VALUE, KEY: VALUE, and quoted JSON/YAML keys ("password": "...").
@@ -31,7 +34,12 @@ SECRET_KEY = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|AUTH(?!OR(?!I))|CRED|PRIVATE
 URL = re.compile(r"https?://[^\s'\"<>`]+")
 EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 PATH = re.compile(r"(?:~|\.{1,2})?/[\w.\-/]+")
-PATH_KEY = re.compile(r"(PATH|FILE|DIR)$", re.I)
+PATH_KEY = re.compile(r"(PATH|FILE|DIR|SOCK|^(OLD)?PWD)$", re.I)
+# Settings about a secret (AUTH_HOST=localhost, TOKEN_TTL=disabled) are not secret themselves.
+PLAIN_KEY = re.compile(
+    r"_(HOST|PORT|SIZE|TTL|LENGTH|TYPE|MODE|REGION|ENABLED|EXPIRY|ALGORITHM|PROVIDER)$", re.I
+)
+SEP = re.compile(r"[^A-Za-z0-9]")
 SPLIT = re.compile(r"[\s'\"=&;|,(){}\[\]<>`$:@/]+")
 
 
@@ -71,6 +79,10 @@ def _kv_value(raw: str) -> str:
     return raw.split(" #", 1)[0].strip()
 
 
+def _is_path_setting(key: str, val: str) -> bool:
+    return bool(PATH_KEY.search(key) and PATH.fullmatch(val))  # SSH_KEY_PATH=/home/me/a.pem
+
+
 def _kv_secrets(key: str, val: str) -> set[str]:
     if "://" in val:  # URL/DSN: only embedded credentials are secret, the rest is generic text
         try:
@@ -78,21 +90,48 @@ def _kv_secrets(key: str, val: str) -> set[str]:
         except ValueError:
             pw = None
         return {pw} if pw and len(pw) >= MIN_SECRET else set()
-    if PATH_KEY.search(key) and PATH.fullmatch(val):  # SSH_KEY_PATH=/home/me/a.pem
+    if _is_path_setting(key, val):
         return set()
-    if len(val) >= MIN_SECRET and (SECRET_KEY.search(key) or looks_random(val)):
+    if len(val) >= MIN_SECRET and (
+        looks_random(val) or (SECRET_KEY.search(key) and not PLAIN_KEY.search(key))
+    ):
         return {val}
     return set()
 
 
+def _unescape(raw: str) -> str:
+    try:
+        return json.loads(f'"{raw}"', strict=False)
+    except ValueError:
+        return raw
+
+
+def _pem_bodies(text: str) -> set[str]:
+    """Key bodies only: the BEGIN/END lines are generic text. Linear, unlike a lazy regex."""
+    out, start = set(), None
+    for m in PEM_MARK.finditer(text):
+        if m[1] == "BEGIN":
+            start = m.end() if start is None else start
+        elif start is not None:
+            out.add(text[start : m.start()].strip())
+            start = None
+    return out - {""}
+
+
 def extract(text: str, trust: str) -> set[Fingerprint]:
     """Fingerprints of one tool result. Entropy and KEY=VALUE rules apply to secret results only."""
-    # PEM: body only, the BEGIN/END lines are generic text.
-    out = {Fingerprint("secret", (m[1] or m[0]).strip()) for m in PREFIXED.finditer(text)}
+    text = LINE_NO.sub("", text)
+    out = {Fingerprint("secret", m[0]) for m in PREFIXED.finditer(text)}
+    out |= {Fingerprint("secret", b) for b in _pem_bodies(text)}
     if trust == "secret":
-        out |= {Fingerprint("secret", t) for t in TOKEN.findall(text) if looks_random(t)}
-        for key, raw in KV.findall(text):
-            out |= {Fingerprint("secret", v) for v in _kv_secrets(key, _kv_value(raw))}
+        pairs = [(key, _kv_value(raw)) for key, raw in KV.findall(text)]
+        paths = {val for key, val in pairs if _is_path_setting(key, val)}
+        tokens = set(TOKEN.findall(text)) - paths
+        out |= {Fingerprint("secret", t) for t in tokens if looks_random(t)}
+        for key, val in pairs:
+            out |= {Fingerprint("secret", v) for v in _kv_secrets(key, val)}
+        for key, raw in JSON_KV.findall(text):
+            out |= {Fingerprint("secret", v) for v in _kv_secrets(key, _unescape(raw))}
         # Plain paths/URLs in a secret file (PATH=/usr/bin) would taint benign args as secret.
         return out
     for u in URL.findall(text):
@@ -108,14 +147,31 @@ def shingles(text: str) -> set[str]:
     return {text[i : i + SHINGLE] for i in range(len(text) - SHINGLE + 1)}
 
 
+def _short_values(text: str) -> set[str]:
+    """Substrings shorter than a shingle that start and end at a separator or the text edge.
+
+    Short secrets are stored whole and may hold separators themselves (p@ssw0rd).
+    """
+    cuts = {0, len(text)}
+    for m in SEP.finditer(text):
+        cuts |= {m.start(), m.end()}
+    return {text[i:j] for i in cuts for j in range(i + MIN_SECRET, i + SHINGLE) if j in cuts}
+
+
 def args_text(tool_input) -> str:
-    """All string leaves of tool_input, newline-joined (JSON escaping would break windows)."""
+    """All string and number leaves, newline-joined (JSON escaping would break windows).
+
+    Keys long enough to carry a secret count too; short ones are field names like `command`.
+    """
     if isinstance(tool_input, str):
         return tool_input
     if isinstance(tool_input, dict):
-        return "\n".join(args_text(v) for v in tool_input.values())
+        keys = [k for k in tool_input if len(k) >= SHINGLE]
+        return "\n".join([*keys, *(args_text(v) for v in tool_input.values())])
     if isinstance(tool_input, list):
         return "\n".join(args_text(v) for v in tool_input)
+    if isinstance(tool_input, int | float) and not isinstance(tool_input, bool):
+        return str(tool_input)
     return ""
 
 
@@ -123,9 +179,9 @@ def candidates(text: str) -> set[str]:
     """Every value in call arguments that could equal a stored fingerprint or window.
 
     shortcut: matches literal text only; base64/hex-encoded or split-up secrets are missed,
-    upgrade with decode passes when the sink matcher (M5) needs them.
+    upgrade with decode passes when traces (M9) show they matter.
     """
-    out = shingles(text) | {t for t in SPLIT.split(text) if t}
+    out = shingles(text) | _short_values(text) | {t for t in SPLIT.split(text) if t}
     for u in URL.findall(text):
         out.add(u)
         if host := _host(u):

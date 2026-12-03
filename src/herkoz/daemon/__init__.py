@@ -1,13 +1,14 @@
 """herkozd: local HTTP daemon receiving Claude Code PreToolUse / PostToolUse hooks.
 
-M3 skeleton: pass-through decisions plus a JSONL audit log.
+/pre decides from taint hits, sinks and policy; /post labels the result and records fingerprints.
+A benign call gets an empty object (no decision), so Claude Code's own prompts still apply. Every
+failure answers 2xx `ask`: a non-2xx reply would let the call through.
 
-Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-11-30):
+Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-12-03):
 - `type: "http"` hooks POST the hook's JSON input with Content-Type application/json and read
   a 2xx JSON body using the same output schema as command hooks. Empty 2xx body = no-op.
-- Input fields used: session_id, hook_event_name, tool_name, tool_use_id. Also present but
-  never logged: transcript_path, cwd, permission_mode, tool_input, tool_response (PostToolUse),
-  duration_ms (PostToolUse).
+- Input fields used: session_id, hook_event_name, tool_name, tool_use_id, cwd, tool_input,
+  tool_response (PostToolUse), error (string, PostToolUseFailure). The last four are never logged.
 - PreToolUse output: {"hookSpecificOutput": {"hookEventName": "PreToolUse",
   "permissionDecision": "allow"|"deny"|"ask"|"defer", "permissionDecisionReason": str}}.
 - PostToolUse no-op: {}.
@@ -21,7 +22,17 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from herkoz import policy
+from herkoz.fingerprint import args_text, extract
+from herkoz.labeller import TRUSTED, label
+from herkoz.sinks import analyse
+from herkoz.store import TaintStore
+
 DEFAULT_PORT = 8787
+MAX_BODY = 8 * 1024 * 1024  # bytes read from the socket at all
+PRE_LIMIT = 128 * 1024  # characters of arguments checked; more -> ask
+POST_LIMIT = 256 * 1024  # characters of a result recorded; more -> session degraded
+ALL_SESSIONS = ""  # degraded mark used when the session of a bad /post is unknown
 
 
 def pre_decision(decision: str, reason: str) -> dict:
@@ -69,62 +80,152 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _payload(self) -> dict:
+        keep, self.close_connection = self.close_connection, True  # body may stay partly unread
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= length <= MAX_BODY:
+            raise ValueError("bad body size")
+        payload = json.loads(self.rfile.read(length))
+        if not isinstance(payload, dict):
+            raise ValueError("hook input must be a JSON object")
+        self.close_connection = keep
+        return payload
+
     def do_POST(self):
         t0 = time.perf_counter_ns()
         if self.path not in ("/pre", "/post"):
             self._reply(404, {"error": "not found"})
             return
+        payload = {}
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            payload = json.loads(self.rfile.read(length))
-            if not isinstance(payload, dict):
-                raise ValueError("hook input must be a JSON object")
-        except ValueError:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
-            self.close_connection = True  # body may be partly unread; don't reuse the stream
-            self._reply(400, {"error": "invalid JSON"})
-            return
-
-        if self.path == "/pre":
-            decision = "allow"
-            body = pre_decision(decision, "herkoz M3 pass-through")
-        else:
-            decision = None
-            body = {}
+            payload = self._payload()
+            result = (self.server.pre if self.path == "/pre" else self.server.post)(payload)
+        except Exception as e:  # fail closed; only the type is logged, a message may hold input
+            result = {"decision": None, "error": type(e).__name__}
+            if self.path == "/pre":
+                result |= {"decision": "ask", "reason": "herkoz could not check this call"}
+            else:
+                sid = payload.get("session_id")
+                self.server.degrade(sid if isinstance(sid, str) else ALL_SESSIONS)
+        reason, decision = result.pop("reason", ""), result["decision"]
+        body = {} if decision in (None, "pass") else pre_decision(decision, reason)
 
         # Never log tool_input / tool_response: they may contain secrets.
-        self.server.audit.write(
-            {
-                "ts": datetime.now(UTC).isoformat(),
-                "event": payload.get("hook_event_name"),
-                "session_id": payload.get("session_id"),
-                "tool_name": payload.get("tool_name"),
-                "decision": decision,
-                "latency_us": (time.perf_counter_ns() - t0) // 1000,
-            }
-        )
+        try:
+            self.server.audit.write(
+                {
+                    "ts": datetime.now(UTC).isoformat(),
+                    "event": payload.get("hook_event_name"),
+                    "session_id": payload.get("session_id"),
+                    "tool_name": payload.get("tool_name"),
+                    **result,
+                    "latency_us": (time.perf_counter_ns() - t0) // 1000,
+                }
+            )
+        except Exception:  # an unlogged decision must not let a call through
+            if decision in ("allow", "pass"):
+                body = pre_decision("ask", "herkoz could not write its audit log")
         self._reply(200, body)
+
+
+def _fields(payload: dict) -> tuple[str, str, dict, str]:
+    sid, tool = payload.get("session_id"), payload.get("tool_name")
+    tool_input, cwd = payload.get("tool_input"), payload.get("cwd")
+    if not (isinstance(sid, str) and sid and isinstance(tool, str) and tool):
+        raise ValueError("missing session_id or tool_name")
+    if not (isinstance(tool_input, dict) and isinstance(cwd, str) and cwd.startswith("/")):
+        raise ValueError("missing tool_input or cwd")
+    return sid, tool, tool_input, cwd
 
 
 class HerkozServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128  # default 5 resets bursts of parallel calls, which fails open
 
-    def __init__(self, port: int, audit_path: Path):
+    def __init__(self, port: int, audit_path: Path, db_path: Path, policy_path: Path):
+        self.policy = policy.load(policy_path)  # invalid policy: refuse to start
         self.audit = AuditLog(audit_path)
+        self.store = TaintStore(str(db_path))
+        self.degraded: set[str] = set()  # kept in memory too, in case the store itself fails
         super().__init__(("127.0.0.1", port), Handler)
+
+    def degrade(self, session_id: str) -> None:
+        self.degraded.add(session_id)
+        try:
+            self.store.mark_degraded(session_id)
+        except Exception:  # the in-memory mark still holds
+            pass
+
+    def is_degraded(self, session_id: str) -> bool:
+        marks = (session_id, ALL_SESSIONS)
+        return any(s in self.degraded or self.store.is_degraded(s) for s in marks)
+
+    def pre(self, payload: dict) -> dict:
+        sid, tool, tool_input, cwd = _fields(payload)
+        text = args_text(tool_input)
+        if len(text) > PRE_LIMIT:
+            return {"decision": "ask", "rule": "too-large", "reason": "herkoz: input too large"}
+        hits = self.store.hits(sid, text)
+        taint = {"secret" for h in hits if h.kind == "secret"}
+        taint |= {"untrusted" for h in hits if h.kind != "secret" and h.trust != TRUSTED}
+        found = analyse(tool, tool_input, cwd)
+        rule = self.policy.decide(
+            policy.Call(
+                tool=tool,
+                args=text,
+                taint=taint,
+                sinks=set(found.sinks),
+                denied=self.store.is_denied(sid, found.resources),
+                degraded=self.is_degraded(sid),
+                secret_path=found.secret_path,
+            )
+        )
+        if rule.decision == "deny":
+            try:
+                self.store.deny(sid, found.to_deny)
+            except Exception:  # still deny, and stop vouching for the rest of the session
+                self.degrade(sid)
+        return {
+            "decision": rule.decision,
+            "rule": rule.id,
+            "sinks": sorted(found.sinks),
+            "taint": sorted(taint),
+            "reason": f"herkoz [{rule.id}]: {rule.reason}",
+        }
+
+    def post(self, payload: dict) -> dict:
+        sid, tool, tool_input, cwd = _fields(payload)
+        if "tool_response" not in payload and "error" not in payload:
+            raise ValueError("no tool output")
+        text = args_text([payload.get("tool_response"), payload.get("error")])
+        if len(text) > POST_LIMIT:
+            self.degrade(sid)
+            text = text[:POST_LIMIT]
+        lab = label(tool, tool_input, cwd)
+        fps = extract(text, lab.trust)
+        if lab.trust == TRUSTED:  # only its secrets matter to the policy
+            fps = {f for f in fps if f.kind == "secret"}
+        self.store.record(sid, str(payload.get("tool_use_id")), lab, fps)
+        return {"decision": None, "taint": [lab.trust]}
 
     def server_close(self):
         super().server_close()
         self.audit.close()
+        self.store.close()
 
 
-def make_server(port: int | None = None, audit_path: Path | None = None) -> HerkozServer:
+def make_server(
+    port: int | None = None, audit_path: Path | None = None, policy_path: Path | None = None
+) -> HerkozServer:
     if port is None:
         port = int(os.environ.get("HERKOZ_PORT", DEFAULT_PORT))
     if audit_path is None:
         audit_path = Path(
             os.environ.get("HERKOZ_AUDIT_LOG", Path.home() / ".herkoz" / "audit.jsonl")
         )
-    return HerkozServer(port, audit_path)
+    if policy_path is None:
+        policy_path = Path(os.environ.get("HERKOZ_POLICY", policy.DEFAULT))
+    return HerkozServer(port, audit_path, audit_path.with_name("taint.db"), policy_path)
 
 
 def main() -> None:
