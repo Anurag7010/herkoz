@@ -1,0 +1,12 @@
+{
+  "name": "herkoz",
+  "description": "Herkoz: a provenance-aware tool-call firewall for coding agents",
+  "owner": {"name": "Anurag7010"},
+  "plugins": [
+    {
+      "name": "herkoz",
+      "source": "./plugin",
+      "description": "Blocks secret and untrusted data from reaching dangerous tool calls"
+    }
+  ]
+}

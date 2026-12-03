@@ -12,6 +12,16 @@ Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-12-03):
 - PreToolUse output: {"hookSpecificOutput": {"hookEventName": "PreToolUse",
   "permissionDecision": "allow"|"deny"|"ask"|"defer", "permissionDecisionReason": str}}.
 - PostToolUse no-op: {}.
+
+Observed on Claude Code 2.1.335, 2026-12-03 (plugin HTTP hooks, key names and types only):
+- `*` and a missing matcher both fired for every tool seen: Read, Edit, Write, Bash, Agent,
+  ToolSearch. Not observed: WebFetch, WebSearch, MCP tools.
+- Subagent calls fire the same hooks with the parent session_id plus agent_id / agent_type.
+- Requests carry Host and no Origin.
+- tool_response: Read {type, file: {filePath, content, numLines, startLine, totalLines}};
+  Bash {stdout, stderr, interrupted, isImage, noOutputExpected}; Write and Edit repeat file text
+  (content / originalFile / structuredPatch); Agent {content: [{type, text}], prompt, ...}.
+- PostToolUseFailure has `error` (string) and is_interrupt, and no tool_response.
 """
 
 import json
@@ -29,6 +39,7 @@ from herkoz.labeller import SECRET, TRUSTED, UNTRUSTED, Label, label
 from herkoz.sinks import PATH_FIELDS, UNKNOWN, analyse
 from herkoz.store import TaintStore
 
+SERVICE = "herkozd"
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024 * 1024  # bytes read from the socket at all
 PRE_LIMIT = 128 * 1024  # characters of arguments checked; more -> ask
@@ -36,6 +47,7 @@ POST_LIMIT = 256 * 1024  # characters of a result recorded; more -> session degr
 BLOB = re.compile(
     r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{10000,}+={0,2}"
 )  # an image in a non-secret result
+LOOPBACK_HOST = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?", re.I)
 ALL_SESSIONS = ""  # degraded mark used when the session of a bad /post is unknown
 
 
@@ -108,8 +120,34 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:  # nothing more is coming
             pass
 
+    def _local(self) -> bool:
+        """False for a web page (Origin) or a rebound DNS name (Host): neither is a hook."""
+        hosts = self.headers.get_all("Host") or []
+        return (
+            "Origin" not in self.headers
+            and len(hosts) == 1
+            and LOOPBACK_HOST.fullmatch(hosts[0].strip()) is not None
+        )
+
+    def _reject(self) -> None:
+        self.close_connection = True  # the body is never read
+        self._reply(403, {"error": "forbidden"})
+        if self.command == "POST":
+            self._drain()
+
+    def do_GET(self):
+        if not self._local():
+            self._reject()
+        elif self.path != "/health":
+            self._reply(404, {"error": "not found"})
+        else:
+            self._reply(200, {"service": SERVICE, "pid": os.getpid()})
+
     def do_POST(self):
         t0 = time.perf_counter_ns()
+        if not self._local():
+            self._reject()
+            return
         if self.path not in ("/pre", "/post"):
             self._reply(404, {"error": "not found"})
             return

@@ -30,7 +30,7 @@ POST = {
 def daemon(tmp_path):
     audit = tmp_path / "audit.jsonl"
     server = make_server(port=0, audit_path=audit)
-    t = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    t = threading.Thread(target=server.serve_forever, args=(0.002,), daemon=True)
     t.start()
     yield server.server_port, audit
     server.shutdown()

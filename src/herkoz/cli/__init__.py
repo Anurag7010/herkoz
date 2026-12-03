@@ -1,0 +1,267 @@
+"""herkoz CLI: init / init --uninstall, start, status, audit.
+
+Claude Code's own settings are only ever changed through `claude plugin` commands. The plugin talks
+to the fixed DEFAULT_PORT, so this CLI does too: HERKOZ_PORT only affects a hand-run `herkozd`.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from herkoz.daemon import DEFAULT_PORT, SERVICE
+
+MIN_CLAUDE = (2, 1, 295)  # older versions ignore onFailure "block" and would fail open
+PLUGIN, MARKETPLACE = "herkoz@herkoz", "herkoz"
+ROOT = Path(__file__).resolve().parents[3]  # the checkout: its marketplace.json ships the plugin
+DAEMON = "from herkoz.daemon import main; main()"
+START_TIMEOUT = 10.0
+
+
+class Failure(Exception):
+    """A step failed; the message says what to do."""
+
+
+def state_dir() -> Path:
+    return Path.home() / ".herkoz"
+
+
+def launcher() -> Path:
+    """Stable path the plugin's SessionStart hook runs."""
+    return state_dir() / "herkoz"
+
+
+def _request(method: str, path: str, port: int, body: dict | None = None) -> dict | None:
+    """The JSON object answered on the port, or None when nothing sensible answers."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request(method, path, body=None if body is None else json.dumps(body).encode())
+        resp = conn.getresponse()
+        data = json.loads(resp.read(65536))
+        return data if resp.status == 200 and isinstance(data, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+
+def health(port: int = DEFAULT_PORT) -> dict | None:
+    found = _request("GET", "/health", port)
+    return found if found and found.get("service") == SERVICE else None
+
+
+def start(port: int = DEFAULT_PORT) -> None:
+    if health(port):
+        return
+    state_dir().mkdir(mode=0o700, exist_ok=True)
+    # A project can set env vars for its session: it must not choose the policy or the log.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERKOZ_")}
+    env["HERKOZ_PORT"] = str(port)
+    with (state_dir() / "herkozd.log").open("ab") as log:
+        proc = subprocess.Popen(  # -I: no PYTHONPATH or cwd imports
+            [sys.executable, "-I", "-c", DAEMON],
+            env=env,
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        if health(port):  # ours, or one a parallel session started first
+            return
+        if proc.poll() is not None:  # a parallel start may hold the port and still be coming up
+            deadline = min(deadline, time.monotonic() + 1)
+        time.sleep(0.05)
+    proc.terminate()  # no-op if it already exited
+    raise Failure(
+        f"the daemon did not start on 127.0.0.1:{port} (port held by another program, or see "
+        f"{state_dir() / 'herkozd.log'})"
+    )
+
+
+def stop(port: int = DEFAULT_PORT) -> bool:
+    found = health(port)
+    if not found:
+        return False
+    pid = found.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        raise Failure("the daemon did not report a usable pid; stop it by hand")
+    ps = subprocess.run(
+        ["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True
+    )
+    if "herkoz" not in ps.stdout:  # never signal a process only because a port answer named it
+        raise Failure(f"process {pid} is not herkozd; stop the daemon by hand")
+    os.kill(pid, signal.SIGTERM)
+    return True
+
+
+def _claude(*args: str) -> str:
+    try:
+        p = subprocess.run(
+            ["claude", *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        raise Failure("the `claude` command is not on PATH") from None
+    except subprocess.TimeoutExpired:
+        raise Failure(f"`claude {' '.join(args)}` timed out") from None
+    if p.returncode != 0:
+        raise Failure(f"`claude {' '.join(args)}` failed: {(p.stderr or p.stdout).strip()}")
+    return p.stdout
+
+
+def _claude_list(*args: str) -> list[dict]:
+    try:
+        found = json.loads(_claude(*args, "list", "--json"))
+    except ValueError:
+        found = None
+    if not isinstance(found, list):
+        raise Failure(f"could not read `claude {' '.join(args)} list --json`")
+    return [x for x in found if isinstance(x, dict)]
+
+
+def _plugin() -> dict | None:
+    return next((p for p in _claude_list("plugin") if p.get("id") == PLUGIN), None)
+
+
+def _marketplace() -> dict | None:
+    found = _claude_list("plugin", "marketplace")
+    return next((m for m in found if m.get("name") == MARKETPLACE), None)
+
+
+def check_version() -> None:
+    text = _claude("--version")
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", text)
+    need = ".".join(map(str, MIN_CLAUDE))
+    if not m:
+        raise Failure(f"could not read the Claude Code version; {need} or later is required")
+    if tuple(map(int, m.groups())) < MIN_CLAUDE:
+        raise Failure(
+            f"Claude Code {m.group(0)} is too old: {need} or later is required, because older "
+            "versions let a call through when the daemon is down"
+        )
+
+
+def verify(port: int = DEFAULT_PORT) -> None:
+    """One real decision: a call that names a secret file must not pass."""
+    probe = {
+        "session_id": "herkoz-init",
+        "cwd": "/",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "/credentials"},
+        "tool_use_id": "herkoz-init",
+    }
+    out = (_request("POST", "/pre", port, probe) or {}).get("hookSpecificOutput")
+    if not isinstance(out, dict) or out.get("permissionDecision") not in ("ask", "deny"):
+        raise Failure("the daemon answered, but did not stop a test call")
+
+
+def init(port: int = DEFAULT_PORT) -> None:
+    check_version()
+    if not (ROOT / ".claude-plugin" / "marketplace.json").is_file():
+        raise Failure("no plugin found: run `uv run herkoz init` from a checkout of the repo")
+    if (found := _marketplace()) and Path(str(found.get("path"))).resolve() != ROOT:
+        raise Failure(
+            f"marketplace '{MARKETPLACE}' already points at {found.get('path')}; "
+            "run `herkoz init --uninstall` first"
+        )
+    # Daemon before plugin: the plugin blocks every call while the daemon is down.
+    start(port)
+    verify(port)
+    target = Path(sys.executable).with_name("herkoz")
+    if not target.is_file():
+        raise Failure(f"{target} does not exist")
+    launcher().unlink(missing_ok=True)
+    launcher().symlink_to(target)
+    _claude("plugin", "marketplace", "add", str(ROOT))
+    _claude("plugin", "install", PLUGIN)
+    if not (_plugin() or {}).get("enabled"):
+        _claude("plugin", "enable", PLUGIN)
+    if not (_plugin() or {}).get("enabled"):
+        raise Failure("the plugin is installed but not enabled")
+    print("herkoz is installed. Start a new Claude Code session to use it.")
+    print(f"If every call is blocked, the daemon is down: run `{launcher()} start`,")
+    print("or turn herkoz off with `claude plugin disable herkoz@herkoz`.")
+
+
+def uninstall(port: int = DEFAULT_PORT) -> None:
+    # Plugin first: if this fails, the daemon must stay up.
+    if _plugin():
+        _claude("plugin", "uninstall", PLUGIN)
+    if _marketplace():
+        _claude("plugin", "marketplace", "remove", MARKETPLACE)
+    launcher().unlink(missing_ok=True)
+    stop(port)
+    print(f"herkoz is removed. Logs and the taint database are kept in {state_dir()}.")
+
+
+def status(port: int = DEFAULT_PORT) -> int:
+    up = health(port)
+    print(f"daemon: {'up on' if up else 'DOWN on'} 127.0.0.1:{port}")
+    try:
+        plugin = _plugin()
+        state = "not installed" if not plugin else "DISABLED"
+        if plugin and plugin.get("enabled"):
+            state = "enabled"
+    except Failure as e:
+        state = f"unknown ({e})"
+    print(f"plugin: {state}")
+    return 0 if up and state == "enabled" else 1
+
+
+def audit(n: int) -> int:
+    path = state_dir() / "audit.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        raise Failure(f"no audit log at {path}") from None
+    for line in lines[-n:]:
+        # Re-encoded, so a crafted tool name cannot send control characters to the terminal.
+        try:
+            print(json.dumps(json.loads(line)))
+        except ValueError:
+            print(json.dumps({"unreadable": line}))
+    return 0
+
+
+def _count(text: str) -> int:
+    if (n := int(text)) < 1:
+        raise ValueError(text)
+    return n
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="herkoz")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init", help="start the daemon and install the Claude Code plugin")
+    p.add_argument("--uninstall", action="store_true", help="undo init (logs are kept)")
+    sub.add_parser("start", help="start the daemon if it is down")
+    sub.add_parser("status", help="show daemon and plugin state")
+    p = sub.add_parser("audit", help="show the last audit lines")
+    p.add_argument("-n", type=_count, default=20)
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "init":
+            uninstall() if args.uninstall else init()
+        elif args.cmd == "start":
+            start()
+        elif args.cmd == "status":
+            return status()
+        else:
+            return audit(args.n)
+    except (Failure, OSError) as e:
+        print(f"herkoz: {e}", file=sys.stderr)
+        return 1
+    return 0
