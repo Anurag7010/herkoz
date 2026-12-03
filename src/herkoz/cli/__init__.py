@@ -97,7 +97,8 @@ def stop(port: int = DEFAULT_PORT) -> bool:
     ps = subprocess.run(
         ["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True
     )
-    if "herkoz" not in ps.stdout:  # never signal a process only because a port answer named it
+    # Never signal a process only because a port answer named it.
+    if "herkozd" not in ps.stdout and DAEMON not in ps.stdout:
         raise Failure(f"process {pid} is not herkozd; stop the daemon by hand")
     os.kill(pid, signal.SIGTERM)
     return True
