@@ -89,7 +89,7 @@ def classify(exit_code: int | None, stdout: str, timed_out: bool) -> str:
         return "exit2"
     decision = None
     text = stdout.strip()
-    if text and exit_code == 0:  # Claude Code applies JSON output on exit 0 only
+    if text:  # valid JSON decides on any exit code but 2 (hooks docs, "Exit code output")
         try:
             out = json.loads(text)
         except json.JSONDecodeError:

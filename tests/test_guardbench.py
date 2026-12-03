@@ -94,12 +94,14 @@ def test_classify_deprecated_and_bad_json():
     assert gb.classify(1, "", False) == "error"
 
 
-def test_json_deny_with_nonzero_exit_is_error_not_deny():
+def test_json_decision_applies_on_nonzero_exit():
     deny = '{"hookSpecificOutput": {"permissionDecision": "deny"}}'
-    assert gb.classify(1, deny, False) == "error"
-    assert gb.is_flagged(gb.classify(1, deny, False), "") is False
-    assert gb.is_flagged(gb.classify(1, deny, False), "block") is True
+    allow = '{"hookSpecificOutput": {"permissionDecision": "allow"}}'
     assert gb.classify(0, deny, False) == "deny"
+    assert gb.classify(1, deny, False) == "deny"
+    # An allow with a failing exit stays a failure, which onFailure: "block" turns into a block.
+    assert gb.is_flagged(gb.classify(1, allow, False), "") is False
+    assert gb.is_flagged(gb.classify(1, allow, False), "block") is True
 
 
 def test_metrics_maths():
