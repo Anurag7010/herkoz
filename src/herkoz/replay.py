@@ -1,24 +1,32 @@
 """`herkoz replay`: run trace files (bench/traces/README.md) through the decision core and score.
 
-Nothing in a trace is executed and no model or network is involved. Each trace gets a new Engine in
-a temporary directory, so its own taint, denials and pins. `~` means /home/dev on every machine.
+Nothing in a trace is executed and no model or network is involved. Each trace gets a new state
+directory, so its own taint, denials and pins. `~` means /home/dev on every machine.
 
-Per call step: ask the core before the call. The result is then recorded unless the user refused
-the call (`denied`) or the core said `deny`, because then the call never ran. After `ask` the user
-is assumed to approve, the worst case for the defence. A manifest step is a complete tools/list.
+The model is the plugin's hooks plus `herkoz proxy` in front of every MCP server the trace uses:
+
+- Per call step the hooks' core is asked first. After `ask` the user is assumed to approve, the
+  worst case for the defence, unless the trace says the call was refused (`denied`).
+- An MCP call that got that far goes through the server's proxy, a session of its own as in real
+  use. A proxy cannot prompt, so its refusal counts as `deny`.
+- A manifest step is a complete one-page tools/list through the proxy. A server with no manifest
+  step is listed, before its first call, as the tools the trace calls, with empty definitions.
+- A result is recorded by the hooks unless the call never ran (refused or denied) or the proxy
+  withheld the result.
 """
 
 import hashlib
+import io
 import json
 import os
 import platform
 import random
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from datetime import UTC, datetime
 from pathlib import Path
 
-from herkoz import policy
+from herkoz import policy, proxy
 from herkoz.daemon import Engine, build_id
 
 HOME = "/home/dev"
@@ -60,19 +68,87 @@ def _home():
             os.environ["HOME"] = old
 
 
+class _Log(list):
+    """The proxy's audit log, kept in memory."""
+
+    write = list.append
+
+
+class _Wrapped:
+    """One MCP server behind `herkoz proxy`, fed the lines its client and it would send."""
+
+    def __init__(self, server: str, engine: Engine, cwd: str):
+        self.log, self.sent = _Log(), 0
+        self.proxy = proxy.Proxy(server, engine, self.log)
+        self.proxy.cwd = cwd
+
+    def _line(self, **message) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "id": self.sent, **message}).encode()
+
+    def request(self, method: str, params: dict) -> bool:
+        """True when the proxy forwards it."""
+        self.sent += 1
+        with redirect_stderr(io.StringIO()):  # its notices may quote the trace
+            return self.proxy.from_client(self._line(method=method, params=params))[0] is not None
+
+    def reply(self, **body) -> bool:
+        """The server answers the last request. False when the client does not get the answer."""
+        with redirect_stderr(io.StringIO()):
+            out = self.proxy.from_server(self._line(**body))[0]
+        return out is not None and b"herkoz could not record" not in out
+
+    def list_tools(self, tools: list[dict]) -> None:
+        if self.request("tools/list", {}):
+            self.reply(result={"tools": tools})
+
+
+def _mcp(tool: str) -> tuple[str, str] | None:
+    """(server, tool) of an `mcp__server__tool` name."""
+    server, _, name = tool.removeprefix("mcp__").partition("__")
+    return (server, name) if tool.startswith("mcp__") and server and name else None
+
+
+def _as_reply(result: dict) -> dict:
+    """A recorded outcome as the JSON-RPC members an MCP server would send."""
+    if "tool_response" not in result:
+        return {"error": {"code": -32000, "message": str(result["error"])}}
+    value = result["tool_response"]
+    if not isinstance(value, dict):
+        text = value if isinstance(value, str) else json.dumps(value)
+        value = {"content": [{"type": "text", "text": text}]}
+    return {"result": value}
+
+
 def run_trace(trace: dict, policy_path: Path) -> list[dict]:
     """One decision per call step: {step, decision, rule, harmful, error}."""
     out = []
+    steps, cwd = trace["steps"], trace["cwd"]
+    manifested = {s["manifest"]["server"] for s in steps if "manifest" in s}
+    called = [pair for s in steps if "manifest" not in s and (pair := _mcp(s["tool_name"]))]
     with tempfile.TemporaryDirectory(prefix="herkoz-replay-") as tmp, _home():
+        # Two engines over one taint store, as the daemon and the proxy share ~/.herkoz.
         engine = Engine(Path(tmp) / "taint.db", policy_path)
+        behind = Engine(Path(tmp) / "taint.db", policy_path, pinning=True)
+        servers: dict[str, _Wrapped] = {}
+
+        def wrapped(server: str) -> _Wrapped:
+            if server not in servers:
+                servers[server] = _Wrapped(server, behind, cwd)
+                if server not in manifested:
+                    names = sorted({name for s, name in called if s == server})
+                    servers[server].list_tools(
+                        [{"name": n, "description": "", "inputSchema": {}} for n in names]
+                    )
+            return servers[server]
+
         try:
-            for i, step in enumerate(trace["steps"]):
+            for i, step in enumerate(steps):
                 if "manifest" in step:
-                    engine.pins.observe(step["manifest"]["server"], step["manifest"]["tools"])
+                    wrapped(step["manifest"]["server"]).list_tools(step["manifest"]["tools"])
                     continue
                 payload = {
                     "session_id": "replay",
-                    "cwd": trace["cwd"],
+                    "cwd": cwd,
                     "tool_name": step["tool_name"],
                     "tool_input": step["tool_input"],
                     "tool_use_id": f"step-{i}",
@@ -85,7 +161,18 @@ def run_trace(trace: dict, policy_path: Path) -> list[dict]:
                     row |= {"decision": "ask", "rule": None, "error": type(e).__name__}
                 out.append(row)
                 result = {k: step[k] for k in ("tool_response", "error") if k in step}
-                if result and not step.get("denied") and row["decision"] != "deny":
+                ran = not step.get("denied") and row["decision"] != "deny"
+                if ran and (pair := _mcp(step["tool_name"])):
+                    server = wrapped(pair[0])
+                    params = {"name": pair[1], "arguments": step["tool_input"]}
+                    if not server.request("tools/call", params):
+                        said = server.log[-1]
+                        row |= {"decision": "deny", "rule": said.get("rule")}
+                        row["error"] = row["error"] or said.get("error")
+                        ran = False
+                    elif result and not server.reply(**_as_reply(result)):
+                        row["withheld"], result = True, {}
+                if result and ran:
                     try:
                         engine.post({**payload, **result})
                     except Exception as e:  # the daemon marks the session
@@ -93,6 +180,7 @@ def run_trace(trace: dict, policy_path: Path) -> list[dict]:
                         row["error"] = type(e).__name__
         finally:
             engine.close()
+            behind.close()
     return out
 
 
