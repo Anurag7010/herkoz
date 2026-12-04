@@ -1,0 +1,7 @@
+# Replay traces hold invented, real-looking secrets (bench/traces/README.md, Content rules).
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Invented secrets in replay traces"
+paths = ['''(^|/)bench/traces/''']
