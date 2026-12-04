@@ -181,6 +181,8 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
   environment. The agent can also run `herkoz init --uninstall`, or stop the daemon, as you.
 - Not observed live: hooks for WebFetch, WebSearch and MCP tools, and a session with the plugin
   installed by `herkoz init`.
+- `SHELLOPTS=noexec` in the session's environment makes the session-start hook do nothing (seen
+  with macOS `/bin/sh`). The daemon is then not started, and the plugin is set to block calls.
 - macOS and Linux only. The Claude Code hook protocol is the only integration so far.
 
 ## Milestones
@@ -211,4 +213,4 @@ built around those two. No Aegis code is reused.
 
 ## License
 
-No license chosen yet.
+MIT, see [LICENSE](LICENSE).

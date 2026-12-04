@@ -21,6 +21,7 @@ from herkoz.daemon import DEFAULT_PORT, SERVICE, build_id
 
 MIN_CLAUDE = (2, 1, 295)  # older versions ignore onFailure "block" and would fail open
 PLUGIN, MARKETPLACE = "herkoz@herkoz", "herkoz"
+LAUNCH = "herkoz-launch"  # the script the launcher link points at
 ROOT = Path(__file__).resolve().parents[3]  # the checkout: its marketplace.json ships the plugin
 RUN = "import sys; from herkoz.cli import main; sys.exit(main())"
 DAEMON = "from herkoz.daemon import main; main()"
@@ -60,19 +61,27 @@ def health(port: int = DEFAULT_PORT) -> dict | None:
 
 
 def _check_launcher() -> None:
-    if launcher().exists() and not launcher().is_symlink():
+    link = launcher()
+    # Only a link made by init is replaced or removed: any other file or link is the user's.
+    ours = link.is_symlink() and Path(os.readlink(link)).name == LAUNCH
+    if os.path.lexists(link) and not ours:
         raise Failure(f"{launcher()} is not a link made by herkoz; move it away first")
 
 
 def write_launcher() -> None:
     _check_launcher()
     # -I must be on the command line: PYTHONPATH can replace modules Python loads at start-up.
-    script = Path(sys.executable).with_name("herkoz-launch")
+    script = Path(sys.executable).with_name(LAUNCH)
     run = shlex.join([sys.executable, "-I", "-c", RUN])
-    script.write_text(f'#!/bin/sh\nexec {run} "$@"\n')
-    script.chmod(0o755)
-    launcher().unlink(missing_ok=True)
-    launcher().symlink_to(script)
+    # Build aside and rename: a session starting meanwhile always finds a whole launcher.
+    new = script.with_name(f"{LAUNCH}.new")
+    new.write_text(f'#!/bin/sh\nexec {run} "$@"\n')
+    new.chmod(0o755)
+    new.replace(script)
+    link = launcher().with_name("herkoz.new")
+    link.unlink(missing_ok=True)
+    link.symlink_to(script)
+    link.replace(launcher())
 
 
 def _current(found: dict, port: int) -> bool:
