@@ -72,11 +72,12 @@ way. Other environment a project controls, such as `HOME`, can still redirect it
 ## MCP proxy and manifest pinning
 
 `herkoz proxy` is a stdio relay for MCP clients. In the client's server config, put it in front of
-the real command:
+the real command. Use the script in the checkout's virtual environment, which leaves the server's
+working directory and environment alone (`uv run --directory` would not):
 
 ```json
-{"command": "uv", "args": ["run", "--directory", "/path/to/herkoz",
-  "herkoz", "proxy", "--name", "notes", "--", "your-mcp-server"]}
+{"command": "/path/to/herkoz/.venv/bin/herkoz",
+ "args": ["proxy", "--name", "notes", "--", "your-mcp-server"]}
 ```
 
 - Calls, resource reads, prompt requests and their results go through the same labelling and policy
@@ -87,6 +88,7 @@ the real command:
 
 Limits of the proxy:
 
+- Pins are kept by `--name`: two different servers wrapped under one name show up as changed.
 - It sees only the server it wraps. Each server is its own session, so a secret read through one
   server or a built-in tool is not recognised in a call to another.
 - `ask` rules refuse with no way to approve one call. This includes a value from an earlier result,
