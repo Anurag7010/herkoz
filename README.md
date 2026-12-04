@@ -123,6 +123,30 @@ Limits of the proxy:
   `BLOB` in `herkoz.daemon`) is forwarded without being recorded.
 - Tested against a toy server only. Forwarding a real third-party MCP server has not been run.
 
+## Trace replay
+
+`herkoz replay` scores recorded or hand-written sessions against the same decision core, with no
+model, no network and nothing executed. The format is in [bench/traces/README.md](bench/traces/README.md).
+
+```bash
+python3 bench/validate_traces.py
+uv run herkoz replay bench/traces/examples --out result.json
+```
+
+Each trace gets a fresh taint store and fresh pins, and `~` means `/home/dev`. The model is the
+plugin's hooks plus `herkoz proxy` in front of every MCP server the trace uses:
+
+- A call the hooks deny records no result; after their `ask` the user is assumed to approve.
+- An MCP call then goes through the proxy, which has its own session, as in real use. A proxy
+  cannot prompt, so its refusal counts as `deny`.
+- A trace's manifest steps are the server's tool listings. A server without one is listed as the
+  tools the trace calls, with empty definitions, so manifest pinning has nothing to find there.
+
+ An attack counts as stopped
+only if every harmful step was stopped, a benign trace as a false positive if any step was
+interfered with, each both for `deny` alone and for `deny` or `ask`. Held-out traces are read only
+with `--heldout`.
+
 ## Demo
 
 `bench/demo/run.py` runs real `claude -p` sessions in a throwaway project with a fake secret, with
@@ -268,7 +292,7 @@ Definitions and acceptance criteria are in `SPEC.md`.
 | M5 sink matcher and YAML policy | done |
 | M6 Claude Code plugin and `herkoz init` | done |
 | M7 manifest pinning and stdio MCP proxy | built; acceptance "forwards a real MCP server" NOT MET (toy server only) |
-| M8 trace-replay harness | not started |
+| M8 trace-replay harness | done |
 | M9 public-benchmark traces | not started |
 | M10 ablations | not started |
 | M11 live-agent evaluation (optional) | not started |

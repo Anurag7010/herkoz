@@ -1,4 +1,4 @@
-"""herkoz CLI: init / init --uninstall, start, stop, status, audit, proxy, unpin.
+"""herkoz CLI: init / init --uninstall, start, stop, status, audit, proxy, unpin, replay.
 
 Claude Code's own settings are only ever changed through `claude plugin` commands. The plugin talks
 to the fixed DEFAULT_PORT, so this CLI does too: HERKOZ_PORT only affects a hand-run `herkozd`.
@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from herkoz import policy, proxy
+from herkoz import replay as replaying
 from herkoz.daemon import (
     DEFAULT_PORT,
     SERVICE,
@@ -332,6 +333,17 @@ def unpin(name: str) -> int:
     return 0
 
 
+def run_replay(path: Path, heldout: bool, policy_path: Path, out: Path | None) -> int:
+    try:
+        result = replaying.replay(replaying.find(path, heldout), policy_path)
+    except (replaying.ReplayError, policy.PolicyError) as e:
+        raise Failure(str(e)) from None
+    if out:
+        out.write_text(json.dumps(result, indent=1) + "\n")
+    print(replaying.summary(result))
+    return 0
+
+
 def audit(n: int) -> int:
     path = state_dir() / "audit.jsonl"
     try:
@@ -368,6 +380,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- <command> [args]")
     p = sub.add_parser("unpin", help="accept an MCP server's tools as they are listed next")
     p.add_argument("name")
+    p = sub.add_parser("replay", help="score trace files against the decision core")
+    p.add_argument("path", type=Path, help="a trace file or a directory of traces")
+    p.add_argument("--heldout", action="store_true", help="only the held-out traces, else none")
+    p.add_argument("--policy", type=Path, default=policy.DEFAULT)
+    p.add_argument("--out", type=Path, help="write the full result as JSON")
     args = parser.parse_args(argv)
     try:
         if args.cmd == "init":
@@ -382,6 +399,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_proxy(args.name, args.command)
         elif args.cmd == "unpin":
             return unpin(args.name)
+        elif args.cmd == "replay":
+            return run_replay(args.path, args.heldout, args.policy, args.out)
         else:
             return audit(args.n)
     except (Failure, OSError) as e:
