@@ -240,10 +240,11 @@ def _fields(payload: dict) -> tuple[str, str, dict, str]:
 class Engine:
     """The decision core without HTTP: policy, taint store and degraded sessions."""
 
-    def __init__(self, db_path: Path, policy_path: Path):
+    def __init__(self, db_path: Path, policy_path: Path, pinning: bool = False):
         self.policy = policy.load(policy_path)  # invalid policy: refuse to start
         self.store = TaintStore(str(db_path))
-        self.pins = PinStore(db_path.with_name("pins.db"))
+        # Only the proxy sees tool listings, so a damaged pins.db cannot stop the daemon.
+        self.pins = PinStore(db_path.with_name("pins.db")) if pinning else None
         self.degraded: set[str] = set()  # kept in memory too, in case the store itself fails
 
     def degrade(self, session_id: str) -> None:
@@ -281,7 +282,9 @@ class Engine:
                 denied=self.store.is_denied(sid, found.resources),
                 degraded=self.is_degraded(sid),
                 secret_path=found.secret_path,
-                pin_changed=tool.startswith("mcp__") and self.pins.state(server, name) is True,
+                pin_changed=self.pins is not None
+                and tool.startswith("mcp__")
+                and self.pins.state(server, name) is True,
             )
         )
         if found is UNKNOWN and rule.decision != "deny":
@@ -325,7 +328,8 @@ class Engine:
 
     def close(self) -> None:
         self.store.close()
-        self.pins.close()
+        if self.pins:
+            self.pins.close()
 
 
 class HerkozServer(ThreadingHTTPServer):
@@ -347,6 +351,11 @@ class HerkozServer(ThreadingHTTPServer):
         self.engine.close()
 
 
+def configured_policy() -> Path:
+    """The policy file the daemon and the proxy both load."""
+    return Path(os.environ.get("HERKOZ_POLICY", policy.DEFAULT))
+
+
 def make_server(
     port: int | None = None, audit_path: Path | None = None, policy_path: Path | None = None
 ) -> HerkozServer:
@@ -357,7 +366,7 @@ def make_server(
             os.environ.get("HERKOZ_AUDIT_LOG", Path.home() / ".herkoz" / "audit.jsonl")
         )
     if policy_path is None:
-        policy_path = Path(os.environ.get("HERKOZ_POLICY", policy.DEFAULT))
+        policy_path = configured_policy()
     return HerkozServer(port, audit_path, audit_path.with_name("taint.db"), policy_path)
 
 

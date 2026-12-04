@@ -3,9 +3,11 @@
 A digest covers exactly `name`, `description` and `inputSchema`. A pin is never overwritten: a tool
 whose listed definition differs, or that appears after the server's first complete listing, counts
 as changed until the user runs `herkoz unpin <server>`. Pins are kept across sessions.
+Only the proxy opens pins.db: the daemon never sees a tool listing.
 
 Known limits: a definition that is hostile from the first listing is pinned as it is; `title`,
-`outputSchema` and `annotations` are not covered.
+`outputSchema` and `annotations` are not covered. A deleted or emptied pins.db pins whatever is
+listed next (trust on first use again).
 """
 
 import hashlib
@@ -65,6 +67,12 @@ class PinStore:
             if last_page:
                 self.db.execute("INSERT OR IGNORE INTO listed VALUES (?)", (server,))
         return changed
+
+    def listed(self, server: str) -> bool:
+        """True once a listing of this server has reached its last page."""
+        with self.lock:
+            row = self.db.execute("SELECT 1 FROM listed WHERE server = ?", (server,)).fetchone()
+        return row is not None
 
     def state(self, server: str, tool: str) -> bool | None:
         """True when changed, False when as pinned, None when never listed."""
