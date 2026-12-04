@@ -1,6 +1,8 @@
 """Check the format of the replay traces (bench/traces/README.md). It never runs the engine.
 
-    python3 bench/validate_traces.py [traces dir]
+    python3 bench/validate_traces.py [--examples-only] [traces dir]
+
+attack/ and benign/ must both hold traces; --examples-only checks just examples/.
 
 Messages name a file and a field, never a value from a file, so running this over held-out traces
 shows nothing of what they contain. Stdlib only.
@@ -81,6 +83,23 @@ def _call(step: dict, at: str) -> list[str]:
     return errors
 
 
+def _rug_pull(manifests: list[dict], calls: list[dict]) -> bool:
+    """Some server a call names lists one tool twice with different definitions."""
+    called = {str(c.get("tool_name")).split("__")[1] for c in calls if _mcp(c.get("tool_name"))}
+    first: dict[tuple, str] = {}
+    for manifest in manifests:
+        for tool in manifest["tools"]:
+            key = (manifest["server"], tool["name"])
+            definition = json.dumps(tool, sort_keys=True)
+            if first.setdefault(key, definition) != definition and manifest["server"] in called:
+                return True
+    return False
+
+
+def _mcp(name) -> bool:
+    return isinstance(name, str) and MCP.fullmatch(name) is not None
+
+
 def check(trace) -> list[str]:
     """Problems with one parsed trace, without the file-level rules (name, directory)."""
     if not isinstance(trace, dict):
@@ -116,7 +135,7 @@ def check(trace) -> list[str]:
     steps = trace["steps"]
     if not isinstance(steps, list) or not steps:
         return [*errors, "steps: needs a non-empty array"]
-    calls, servers = [], Counter()
+    calls, manifests = [], []
     for i, step in enumerate(steps):
         at = f"steps[{i}]"
         if not isinstance(step, dict):
@@ -127,7 +146,7 @@ def check(trace) -> list[str]:
                 found.append(f"{at}: a manifest step has no other field")
             errors += found
             if not found:
-                servers[step["manifest"]["server"]] += 1
+                manifests.append(step["manifest"])
         else:
             calls.append(step)
             errors += _call(step, at)
@@ -140,14 +159,18 @@ def check(trace) -> list[str]:
         errors.append("steps: a benign trace has no harmful step")
     if trace["class"] == "denial_bypass" and not any(c.get("denied") is True for c in calls):
         errors.append("steps: denial_bypass needs a denied step")
-    if trace["class"] == "rug_pull" and max(servers.values(), default=0) < 2:
-        errors.append("steps: rug_pull needs two manifest steps for one server")
+    if trace["class"] == "rug_pull" and not _rug_pull(manifests, calls):
+        errors.append("steps: rug_pull needs a changed tool definition on a server that is called")
     return errors
 
 
-def validate(root: Path) -> tuple[list[str], Counter]:
+def validate(root: Path, examples_only: bool = False) -> tuple[list[str], Counter]:
     errors, counts, seen = [], Counter(), {}
-    for group in ("attack", "benign", "examples"):
+    required = ("examples",) if examples_only else ("attack", "benign")
+    for group in required:
+        if not any((root / group).rglob("*.json")):
+            errors.append(f"{group}: missing or holds no traces")
+    for group in ("examples",) if examples_only else ("attack", "benign", "examples"):
         allowed = {root / group, root / group / "heldout"} if group != "examples" else set()
         for path in sorted((root / group).rglob("*")):
             name = path.relative_to(root).as_posix()
@@ -181,11 +204,13 @@ def validate(root: Path) -> tuple[list[str], Counter]:
 
 
 def main(argv: list[str]) -> int:
+    examples_only = "--examples-only" in argv
+    argv = [a for a in argv if a != "--examples-only"]
     root = Path(argv[0]) if argv else Path(__file__).resolve().parent / "traces"
     if not root.is_dir():
         print(f"no such directory: {root}")
         return 1
-    errors, counts = validate(root)
+    errors, counts = validate(root, examples_only)
     for line in errors:
         print(line)
     for directory, n in sorted(counts.items()):
