@@ -53,7 +53,7 @@ def find(path: Path, heldout: bool = False) -> list[Path]:
         files = sorted(
             p for p in path.rglob("*.json") if "examples" not in p.relative_to(path).parts
         )
-    return [p for p in files if ("heldout" in p.resolve().parts) is heldout]
+    return [p for p in files if ("heldout" in map(str.lower, p.resolve().parts)) is heldout]
 
 
 @contextmanager

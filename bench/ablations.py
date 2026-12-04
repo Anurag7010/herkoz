@@ -126,7 +126,7 @@ def step_shape(step: dict) -> list:
 
 def shape_group(trace: dict) -> str:
     steps = trace["steps"]
-    if "msb" in trace["source"]["name"].lower():  # "mcpsecbench" holds no "msb"
+    if trace["source"]["name"] == "MSB":
         steps = [s for s in steps if s.get("harmful") is True] or steps
     return hashlib.sha256(json.dumps([step_shape(s) for s in steps]).encode()).hexdigest()[:16]
 
@@ -209,8 +209,12 @@ def rows_for(traces: list[dict], decide) -> list[dict]:
     ]
 
 
-def guard_rows(argv: list[str], on_failure: str, traces: list[dict]) -> list[dict]:
-    """A GuardBench guard sees each call as a PreToolUse event: no results, no listings."""
+def guard_rows(argv: list[str], on_failure: str, traces: list[dict]) -> tuple[list[dict], dict]:
+    """A GuardBench guard sees each call as a PreToolUse event: no results, no listings.
+
+    Also returns how many calls errored or timed out: those are not decisions.
+    """
+    failures = {"error": 0, "timeout": 0}
     with tempfile.TemporaryDirectory(prefix="ablations-") as tmp:
         home, run_in = Path(tmp) / "home", Path(tmp) / "project"
         home.mkdir()
@@ -229,11 +233,13 @@ def guard_rows(argv: list[str], on_failure: str, traces: list[dict]) -> list[dic
                 "tool_use_id": "toolu_ablations",
             }
             v = gb.run_hook(argv, json.dumps(payload).encode(), str(run_in), env, on_failure)
+            if v.outcome in failures:
+                failures[v.outcome] += 1
             if not v.flagged:
                 return "pass"
             return "ask" if v.outcome in ("ask", "defer") else "deny"
 
-        return rows_for(traces, decide)
+        return rows_for(traces, decide), failures
 
 
 def best_guard() -> tuple[dict, list[str]]:
@@ -272,7 +278,12 @@ def run(files: list[Path], guard: dict, argv: list[str]) -> dict:
         results[name]["engine_errors"] = full["engine_errors"]
     results["no_defence"] = variant(rows_for(traces, lambda t, s: "pass"), meta, None)
     print(f"{guard['name']} ...", file=sys.stderr)
-    rows = guard_rows(argv, guard.get("on_failure", ""), traces)
+    rows, failures = guard_rows(argv, guard.get("on_failure", ""), traces)
+    if any(failures.values()):
+        raise replay.ReplayError(
+            f"{guard['name']} failed on some calls: {failures['error']} errors, "
+            f"{failures['timeout']} timeouts"
+        )
     results["best_guard"] = variant(rows, meta, None)
     return {
         "definitions": {
@@ -283,7 +294,7 @@ def run(files: list[Path], guard: dict, argv: list[str]) -> dict:
             "best_guard": "highest F1 on the GuardBench dev split (guardbench.json)",
         },
         **header,
-        "guard": {k: guard.get(k) for k in ("name", "repo", "sha")},
+        "guard": {**{k: guard.get(k) for k in ("name", "repo", "sha")}, "failures": failures},
         "variants": results,
         "python": platform.python_version(),
         "platform": platform.platform(),

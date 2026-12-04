@@ -4,4 +4,4 @@ useDefault = true
 
 [[allowlists]]
 description = "Invented secrets in replay traces"
-paths = ['''(^|/)bench/traces/''']
+paths = ['''^bench/traces/''']

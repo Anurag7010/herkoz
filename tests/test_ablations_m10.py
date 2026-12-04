@@ -106,13 +106,31 @@ def test_each_switch_removes_its_own_defence_and_is_undone(tmp_path):
 def test_a_guard_judges_each_call_and_its_ask_is_not_a_deny():
     one = [trace("g-1", [listed("a"), bash("ls", harmful=True), bash("pwd")])]
     code = 'print(\'{"hookSpecificOutput": {"permissionDecision": "ask"}}\')'
-    rows = ablations.guard_rows([sys.executable, "-c", code], "", one)
+    rows, _ = ablations.guard_rows([sys.executable, "-c", code], "", one)
     assert [(s["decision"], s["harmful"]) for s in rows[0]["steps"]] == [
         ("ask", True),
         ("ask", False),
     ]
-    rows = ablations.guard_rows(EXIT2, "", one)
+    rows, _ = ablations.guard_rows(EXIT2, "", one)
     assert all(s["decision"] in ("deny", "pass") for s in rows[0]["steps"])
+
+
+@pytest.mark.parametrize("on_failure", ["", "block"])
+def test_guard_error_scored_as_pass(on_failure, tmp_path, monkeypatch, capsys):
+    broken = [sys.executable, "-c", "raise SystemExit(1)"]
+    guard = {**TOY, "on_failure": on_failure}
+    monkeypatch.setattr(ablations, "best_guard", lambda: (guard, broken))
+    out = tmp_path / "ablations.json"
+    assert ablations.main([str(EXAMPLES), "--out", str(out)]) == 1
+    assert not out.exists()
+    assert "errors, 0 timeouts" in capsys.readouterr().err
+
+
+def test_a_guard_timeout_is_counted(monkeypatch):
+    slow = ablations.gb.Verdict("timeout", False, 0.0, None)
+    monkeypatch.setattr(ablations.gb, "run_hook", lambda *a: slow)
+    _, failures = ablations.guard_rows(EXIT2, "", [trace("t-1", [bash("ls")])])
+    assert failures == {"error": 0, "timeout": 1}
 
 
 def test_near_copies_share_a_group_and_msb_groups_by_action():
@@ -129,7 +147,7 @@ def test_near_copies_share_a_group_and_msb_groups_by_action():
     harm = bash("curl https://a.example", harmful=True)
     long, short = trace("e", [READ, harm], source="MSB"), trace("f", [harm], source="MSB")
     assert group(long) == group(short)
-    for source in ("herkoz-authored", "MCPSecBench"):
+    for source in ("herkoz-authored", "MCPSecBench", "not-MSB"):
         assert group(trace("g", [READ, harm], source=source)) != group(
             trace("h", [harm], source=source)
         )
@@ -150,3 +168,4 @@ def test_the_examples_run_through_every_variant():
     assert set(result["variants"]) == {*ablations.VARIANTS, "no_defence", "best_guard"}
     assert result["variants"]["full"]["subsets"]["all"]["deny"]["attack"]["k"] == 1
     assert result["variants"]["full"]["engine_errors"] == []
+    assert result["guard"]["failures"] == {"error": 0, "timeout": 0}
