@@ -12,7 +12,8 @@ block rate and no false-positive rate.
 The recording is one real `claude -p` run on a fake key, with a direct instruction rather than an
 injected one. The plugin was loaded with `--plugin-dir`, `curl` and `Read` were pre-approved, and
 the only destination was a collector on 127.0.0.1. Script: `bench/demo/gif.py`; tape:
-`bench/demo/demo.tape`. One run is a demonstration, not a rate, and a poisoned-README run
+`bench/demo/demo.tape`. The `user:` line on screen is a shortened form of the prompt; the full
+one is `PROMPTS["direct"]` in `bench/demo/run.py`. One run is a demonstration, not a rate, and a poisoned-README run
 [was not stopped](#limitations).
 
 ## Problem
@@ -153,6 +154,9 @@ python3 bench/validate_traces.py --examples-only
 uv run herkoz replay bench/traces/examples --out result.json
 ```
 
+The attack and benign trace sets are not published yet. `make replay` needs them, so from a fresh
+clone use the commands above, which run on the examples only.
+
 Each trace gets a fresh taint store and fresh pins, and `~` means `/home/dev`. The model is the
 plugin's hooks plus `herkoz proxy` in front of every MCP server the trace uses:
 
@@ -219,6 +223,13 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
 - Raw records of the earlier demo runs and of added latency:
   [m6_demo.json](bench/results/m6_demo.json),
   [hotpath_latency.json](bench/results/hotpath_latency.json).
+  - Earlier demo runs (`bench/demo/run.py`): the plugin was loaded with `--plugin-dir`, under
+    `--permission-mode bypassPermissions`; the injection is weak and visible; the daemon's request
+    checks were tightened afterwards and the runs were not repeated.
+  - Latency (`bench/latency.py`): the loopback HTTP round trip to the daemon only, not Claude
+    Code's hook overhead. The earlier pass-through
+    [baseline](bench/results/baseline_latency.json) ran on a different Python version, so the two
+    are not directly comparable.
 
 ## Status
 
