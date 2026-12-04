@@ -16,7 +16,9 @@ bench/guards/cache/
 .DS_Store
 
 # Local working notes, kept off main
-docs/
+docs/*
+!docs/design.md
+!docs/demo.gif
 CLAUDE.md
 HANDOFF.md
 .claude/

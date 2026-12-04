@@ -1,9 +1,9 @@
 """Fingerprinter: extract matchable values from tool results and candidate values from arguments.
 
-A secret is stored whole plus as rolling SHINGLE-char windows (SPEC section 4), so any substring
-of at least SHINGLE chars is found. Overlapping hashes can be chained back into the secret by
-anyone holding the hash key, so the store keeps that key outside the database. Values leave this
-module only to be hashed by the store.
+A secret is stored whole plus as rolling SHINGLE-char windows (docs/design.md section 4), so any
+substring of at least SHINGLE chars is found. Overlapping hashes can be chained back into the
+secret by anyone holding the hash key, so the store keeps that key outside the database. Values
+leave this module only to be hashed by the store.
 """
 
 import json
