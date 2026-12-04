@@ -33,7 +33,7 @@ def secrets_of(text, trust=SECRET):
     return {f.value for f in extract(text, trust) if f.kind == "secret"}
 
 
-# ---------------------------------------------------------------- acceptance (SPEC M4)
+# ---------------------------------------------------------------- acceptance (milestone M4)
 
 
 def test_secret_read_in_call1_detected_in_call2_args_including_substrings():

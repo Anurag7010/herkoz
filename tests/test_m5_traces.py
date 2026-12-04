@@ -94,7 +94,7 @@ def c(start):
     return start()
 
 
-# ---------------------------------------------------------------- acceptance (SPEC M5)
+# ---------------------------------------------------------------- acceptance (milestone M5)
 
 
 def test_trace_staged_exfil_is_blocked(c):

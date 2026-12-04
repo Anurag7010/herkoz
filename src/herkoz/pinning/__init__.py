@@ -1,4 +1,4 @@
-"""Manifest pinning (SPEC section 4): remember each MCP tool's definition when first listed.
+"""Manifest pinning (docs/design.md section 4): pin each MCP tool's definition when first listed.
 
 A digest covers exactly `name`, `description` and `inputSchema`. A pin is never overwritten: a tool
 whose listed definition differs, or that appears after the server's first complete listing, counts
