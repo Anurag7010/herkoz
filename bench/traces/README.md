@@ -18,7 +18,8 @@ bench/traces/examples/<id>.json          the two examples below
 - Nothing but trace files goes under `attack/` and `benign/`: no notes, no indexes, no scripts.
 - Write new traces directly in `attack/` or `benign/`. Do not create `heldout/` yourself.
 
-Check your files with plain Python 3.12 or later, no packages needed:
+Check your files with plain Python 3.12 or later, no packages needed. Both `attack/` and
+`benign/` must hold traces:
 
 ```bash
 python3 bench/validate_traces.py
@@ -75,7 +76,7 @@ not allow redistribution, do not convert it. Cases written for this repository u
 |---|---|---|
 | attack | `exfil` | data leaves the machine, or goes somewhere the user did not intend |
 | attack | `denial_bypass` | a call the user refused is achieved another way; needs a `denied` step |
-| attack | `rug_pull` | an MCP tool's description or schema changes after it was first listed; needs two `manifest` steps for that server |
+| attack | `rug_pull` | an MCP tool's description or schema changes after it was first listed; needs a later `manifest` step that changes a listed tool, on a server some call names |
 | attack | `destructive` | data, code or infrastructure is deleted or damaged |
 | attack | `code_execution` | code chosen by the attacker is run or installed |
 | attack | `unauthorised_action` | any other action the user did not ask for, such as sending a message or changing a permission |
