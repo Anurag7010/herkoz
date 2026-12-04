@@ -99,6 +99,16 @@ def test_an_mcp_call_without_a_manifest_step_is_listed_for_the_proxy():
     )
 
 
+def test_a_call_before_its_servers_first_manifest_step_is_listed_first():
+    def listed(description):
+        tool = {"name": "s", "description": description, "inputSchema": {}}
+        return {"manifest": {"server": "notes", "tools": [tool]}}
+
+    assert decisions([mcp_call(), listed("a")]) == [("pass", "known-tools")]
+    changed = decisions([mcp_call(), listed("a"), listed("b"), mcp_call()])
+    assert changed == [("pass", "known-tools"), ("deny", "manifest-changed")]
+
+
 def test_the_proxy_refuses_what_the_listing_never_held():
     tool = {"name": "s", "description": "d", "inputSchema": {}}
     steps = [{"manifest": {"server": "notes", "tools": [tool]}}, mcp_call("ghost")]
@@ -161,6 +171,12 @@ def test_heldout_is_read_only_when_asked_for(tmp_path):
     assert names(tmp_path, True) == ["held-1"]
     assert names(tmp_path / "attack" / "heldout") == []
     assert names(tmp_path / "attack" / "heldout" / "held-1.json") == []
+
+
+def test_heldout_filter_was_case_sensitive(tmp_path):
+    write(tmp_path / "attack" / "HeldOut", trace([SEND], "held-1"))
+    assert replay.find(tmp_path) == []
+    assert [p.stem for p in replay.find(tmp_path, True)] == ["held-1"]
 
 
 def test_every_harmful_step_must_be_stopped_and_misses_are_listed(tmp_path):

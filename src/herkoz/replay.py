@@ -9,8 +9,9 @@ The model is the plugin's hooks plus `herkoz proxy` in front of every MCP server
   worst case for the defence, unless the trace says the call was refused (`denied`).
 - An MCP call that got that far goes through the server's proxy, a session of its own as in real
   use. A proxy cannot prompt, so its refusal counts as `deny`.
-- A manifest step is a complete one-page tools/list through the proxy. A server with no manifest
-  step is listed, before its first call, as the tools the trace calls, with empty definitions.
+- A manifest step is a complete one-page tools/list through the proxy. Every server is listed
+  before its first call, as a client does: with its first manifest step's tools, or, if the trace
+  has none, as the tools the trace calls, with empty definitions.
 - A result is recorded by the hooks unless the call never ran (refused or denied) or the proxy
   withheld the result.
 """
@@ -52,7 +53,7 @@ def find(path: Path, heldout: bool = False) -> list[Path]:
         files = sorted(
             p for p in path.rglob("*.json") if "examples" not in p.relative_to(path).parts
         )
-    return [p for p in files if ("heldout" in p.resolve().parts) is heldout]
+    return [p for p in files if ("heldout" in map(str.lower, p.resolve().parts)) is heldout]
 
 
 @contextmanager
@@ -123,7 +124,10 @@ def run_trace(trace: dict, policy_path: Path) -> list[dict]:
     """One decision per call step: {step, decision, rule, harmful, error}."""
     out = []
     steps, cwd = trace["steps"], trace["cwd"]
-    manifested = {s["manifest"]["server"] for s in steps if "manifest" in s}
+    first: dict[str, list] = {}  # server -> the tools of its first manifest step
+    for s in steps:
+        if "manifest" in s:
+            first.setdefault(s["manifest"]["server"], s["manifest"]["tools"])
     called = [pair for s in steps if "manifest" not in s and (pair := _mcp(s["tool_name"]))]
     with tempfile.TemporaryDirectory(prefix="herkoz-replay-") as tmp, _home():
         # Two engines over one taint store, as the daemon and the proxy share ~/.herkoz.
@@ -134,11 +138,9 @@ def run_trace(trace: dict, policy_path: Path) -> list[dict]:
         def wrapped(server: str) -> _Wrapped:
             if server not in servers:
                 servers[server] = _Wrapped(server, behind, cwd)
-                if server not in manifested:
-                    names = sorted({name for s, name in called if s == server})
-                    servers[server].list_tools(
-                        [{"name": n, "description": "", "inputSchema": {}} for n in names]
-                    )
+                names = sorted({name for s, name in called if s == server})
+                empty = [{"name": n, "description": "", "inputSchema": {}} for n in names]
+                servers[server].list_tools(first.get(server, empty))
             return servers[server]
 
         try:
