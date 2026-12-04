@@ -93,7 +93,7 @@ flowchart LR
 
 - Python 3.12, managed with `uv`; `pydantic` for schemas; stdlib `sqlite3`,
   `http.server` or `starlette`+`uvicorn` (pick the lighter that meets latency).
-- Official MCP Python SDK for the stdio proxy.
+- A stdlib JSON-RPC relay for the stdio proxy (not the MCP SDK): it forwards only what it checked.
 - `pytest`, `hypothesis` for fingerprint/property tests, `ruff`.
 - GitHub Actions for CI (free).
 - Packaging: a Claude Code plugin (hooks + `/herkoz` skill), plus `pipx`/`uvx`

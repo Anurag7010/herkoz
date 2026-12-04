@@ -80,26 +80,42 @@ working directory and environment alone (`uv run --directory` would not):
  "args": ["proxy", "--name", "notes", "--", "your-mcp-server"]}
 ```
 
-- Calls, resource reads, prompt requests and their results go through the same labelling and policy
-  as the hooks, as tool `mcp__notes__<tool>`. A proxy cannot prompt you, so `ask` is a refusal.
-- Each tool's name, description and input schema are pinned when first listed. A tool that later
-  differs, or appears after the first complete listing, is removed from the list the client sees,
-  and calls to it are refused. `uv run herkoz unpin notes` accepts the next listing as the new one.
+A message crosses the proxy only if the proxy understood it and checked or recorded all of it.
+
+- Messages to the server: every string, at any depth, is searched for secrets seen in this session
+  (a hit is refused whatever the policy says), and the params go through the same policy as the
+  hooks, as tool `mcp__notes__<tool>` for calls and `mcp__notes__<method>` otherwise
+  (`tools_list`, `resources_read`). `HERKOZ_POLICY` selects the file, as for the daemon; an
+  invalid one stops the proxy before the server starts. A policy that denies `mcp__*` therefore
+  refuses `initialize` too. A proxy cannot prompt you, so `ask` is a refusal.
+- Messages from the server: recorded as untrusted before the client sees them. A response passes
+  only if its id matches a waiting request in type and value. A message that cannot be recorded
+  whole is not forwarded.
+- Each tool's name, description and input schema are pinned once a listing reaches its last page
+  (at most 100 pages); until then every call is refused. A tool that later differs, or appears
+  after that, is removed from the list the client sees, and calls to it are refused.
+  `uv run herkoz unpin notes` accepts the next listing as the new one.
 
 Limits of the proxy:
 
+- Only the listed client methods of MCP 2025-11-25 and its server notifications pass. Server
+  requests (sampling, elicitation, roots) are refused, tasks are not supported, and a server that
+  needs any of these will not work behind it.
 - Pins are kept by `--name`: two different servers wrapped under one name show up as changed.
-- It sees only the server it wraps. Each server is its own session, so a secret read through one
+  A deleted or emptied `~/.herkoz/pins.db` is trust on first use again. A damaged one stops the
+  proxy, not the daemon; `unpin` moves it aside, which forgets the pins of all servers.
+- It sees only the server it wraps. Each run is its own session, so a secret read through one
   server or a built-in tool is not recognised in a call to another.
-- `ask` rules refuse with no way to approve one call. This includes a value from an earlier result,
-  such as a path or URL, passed back to the same server, and any argument naming a secret file.
-  A filesystem-type server, whose calls reuse paths from earlier results, is mostly unusable
-  behind the proxy for this reason.
+- `ask` rules refuse with no way to approve one message. This includes a URL or path that the
+  server sent and the client passes back, and any argument naming a secret file. Servers whose
+  requests reuse paths or URLs from earlier results (filesystem-type servers, resource reads by
+  listed URI) are likely to be mostly unusable behind the proxy; this has not been measured.
 - A definition that is hostile when first listed is pinned as it is. `title`, `outputSchema` and
-  `annotations` are not pinned, and server notifications are passed on unchecked.
-- Inside Claude Code the hooks never see tool descriptions, so pinning applies only to servers
-  wrapped in the proxy. A client that runs the server from another directory changes what counts as
-  inside the workspace.
+  `annotations` are not pinned.
+- Pinning applies only to servers wrapped in the proxy: the Claude Code hooks never see tool
+  descriptions, and the daemon keeps no pins. A client that runs the server from another directory
+  changes what counts as inside the workspace.
+- Tested against a toy server only. Forwarding a real third-party MCP server has not been run.
 
 ## Demo
 
@@ -245,7 +261,7 @@ Definitions and acceptance criteria are in `SPEC.md`.
 | M4 labeller, fingerprinter, taint store | done |
 | M5 sink matcher and YAML policy | done |
 | M6 Claude Code plugin and `herkoz init` | done |
-| M7 manifest pinning and stdio MCP proxy | built; not yet run against a third-party server |
+| M7 manifest pinning and stdio MCP proxy | built; acceptance "forwards a real MCP server" NOT MET (toy server only) |
 | M8 trace-replay harness | not started |
 | M9 public-benchmark traces | not started |
 | M10 ablations | not started |

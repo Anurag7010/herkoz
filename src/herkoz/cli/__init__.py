@@ -11,13 +11,21 @@ import os
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 from herkoz import policy, proxy
-from herkoz.daemon import DEFAULT_PORT, SERVICE, AuditLog, Engine, build_id
+from herkoz.daemon import (
+    DEFAULT_PORT,
+    SERVICE,
+    AuditLog,
+    Engine,
+    build_id,
+    configured_policy,
+)
 from herkoz.pinning import PinStore
 
 MIN_CLAUDE = (2, 1, 295)  # older versions ignore onFailure "block" and would fail open
@@ -285,7 +293,12 @@ def run_proxy(name: str, command: list[str]) -> int:
         raise Failure("no server command: herkoz proxy --name <name> -- <command> [args]")
     state_dir().mkdir(mode=0o700, exist_ok=True)
     log = AuditLog(state_dir() / "audit.jsonl")
-    engine = Engine(state_dir() / "taint.db", policy.DEFAULT)
+    try:  # before the server is started: a broken policy or state must not run unchecked
+        engine = Engine(state_dir() / "taint.db", configured_policy(), pinning=True)
+    except policy.PolicyError as e:
+        raise Failure(str(e)) from None
+    except sqlite3.DatabaseError as e:
+        raise Failure(f"cannot open state: {e} (a damaged pins.db: herkoz unpin {name})") from None
     try:
         return proxy.run(proxy.Proxy(name, engine, log), command)
     finally:
@@ -295,11 +308,18 @@ def run_proxy(name: str, command: list[str]) -> int:
 
 def unpin(name: str) -> int:
     state_dir().mkdir(mode=0o700, exist_ok=True)
-    pins = PinStore(state_dir() / "pins.db")
+    path = state_dir() / "pins.db"
     try:
-        n = pins.reset(name)
-    finally:
-        pins.close()
+        pins = PinStore(path)
+        try:
+            n = pins.reset(name)
+        finally:
+            pins.close()
+    except sqlite3.DatabaseError:
+        aside = path.with_name(f"pins.db.damaged-{time.time_ns()}")
+        path.rename(aside)
+        print(f"pins.db was damaged; moved to {aside}. Pins of ALL servers are forgotten.")
+        return 0
     print(f"forgot {n} pinned tools of {name}; the next listing is pinned afresh")
     return 0
 
