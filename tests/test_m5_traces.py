@@ -79,7 +79,7 @@ def start(tmp_path):
             policy_path = tmp_path / "policy.yaml"
             policy_path.write_text(policy)
         server = make_server(0, tmp_path / "state" / "audit.jsonl", policy_path=policy_path)
-        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.002,), daemon=True).start()
         servers.append(server)
         return Client(server, tmp_path / "proj")
 

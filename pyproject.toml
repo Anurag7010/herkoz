@@ -8,6 +8,7 @@ dependencies = [
 ]
 
 [project.scripts]
+herkoz = "herkoz.cli:main"
 herkozd = "herkoz.daemon:main"
 
 [dependency-groups]
