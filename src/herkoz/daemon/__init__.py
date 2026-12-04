@@ -3,8 +3,9 @@
 /pre decides from taint hits, sinks and policy; /post labels the result and records fingerprints.
 A benign call gets an empty object (no decision), so Claude Code's own prompts still apply. A
 failure while handling POST /pre, or a request this module rejects on a /pre path, answers 2xx
-`ask`. Other replies are not 2xx: what http.server refuses itself (431, 501), GET, and spellings
-such as /PRE. For those the plugin relies on PreToolUse `onFailure: "block"`.
+`ask`. Other replies are not 2xx: what http.server refuses itself (414, 431, 501, or a reply with
+no status line to a request with no HTTP version), GET, and spellings such as /PRE. For those the
+plugin relies on PreToolUse `onFailure: "block"`.
 
 Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-12-03):
 - `type: "http"` hooks POST the hook's JSON input with Content-Type application/json and read
@@ -39,6 +40,7 @@ from pathlib import Path
 from herkoz import policy
 from herkoz.fingerprint import args_text, extract
 from herkoz.labeller import SECRET, TRUSTED, UNTRUSTED, Label, label
+from herkoz.pinning import PinStore
 from herkoz.sinks import PATH_FIELDS, UNKNOWN, analyse
 from herkoz.store import TaintStore
 
@@ -241,6 +243,7 @@ class Engine:
     def __init__(self, db_path: Path, policy_path: Path):
         self.policy = policy.load(policy_path)  # invalid policy: refuse to start
         self.store = TaintStore(str(db_path))
+        self.pins = PinStore(db_path.with_name("pins.db"))
         self.degraded: set[str] = set()  # kept in memory too, in case the store itself fails
 
     def degrade(self, session_id: str) -> None:
@@ -268,6 +271,7 @@ class Engine:
             found = analyse(tool, tool_input, cwd)
         except ValueError:  # too complex to analyse: assume the worst, so a secret still denies
             found = UNKNOWN
+        server, _, name = tool.removeprefix("mcp__").partition("__")
         rule = self.policy.decide(
             policy.Call(
                 tool=tool,
@@ -277,6 +281,7 @@ class Engine:
                 denied=self.store.is_denied(sid, found.resources),
                 degraded=self.is_degraded(sid),
                 secret_path=found.secret_path,
+                pin_changed=tool.startswith("mcp__") and self.pins.state(server, name) is True,
             )
         )
         if found is UNKNOWN and rule.decision != "deny":
@@ -320,22 +325,21 @@ class Engine:
 
     def close(self) -> None:
         self.store.close()
+        self.pins.close()
 
 
 class HerkozServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128  # default 5 resets bursts of parallel calls, which fails open
 
-    def __init__(
-        self, port: int, audit_path: Path, db_path: Path, policy_path: Path, listen: bool = True
-    ):
+    def __init__(self, port: int, audit_path: Path, db_path: Path, policy_path: Path):
         self.build = build_id(policy_path)
         self.audit = AuditLog(audit_path)  # creates the state directory
         self.engine = Engine(db_path, policy_path)
         self.store, self.degraded = self.engine.store, self.engine.degraded
         self.pre, self.post = self.engine.pre, self.engine.post
         self.degrade = self.engine.degrade
-        super().__init__(("127.0.0.1", port), Handler, bind_and_activate=listen)
+        super().__init__(("127.0.0.1", port), Handler)
 
     def server_close(self):
         super().server_close()
@@ -344,10 +348,7 @@ class HerkozServer(ThreadingHTTPServer):
 
 
 def make_server(
-    port: int | None = None,
-    audit_path: Path | None = None,
-    policy_path: Path | None = None,
-    listen: bool = True,
+    port: int | None = None, audit_path: Path | None = None, policy_path: Path | None = None
 ) -> HerkozServer:
     if port is None:
         port = int(os.environ.get("HERKOZ_PORT", DEFAULT_PORT))
@@ -357,8 +358,7 @@ def make_server(
         )
     if policy_path is None:
         policy_path = Path(os.environ.get("HERKOZ_POLICY", policy.DEFAULT))
-    db_path = audit_path.with_name("taint.db")
-    return HerkozServer(port, audit_path, db_path, policy_path, listen)
+    return HerkozServer(port, audit_path, audit_path.with_name("taint.db"), policy_path)
 
 
 def main() -> None:

@@ -1,5 +1,6 @@
 import http.client
 import json
+import socket
 import threading
 
 import pytest
@@ -88,3 +89,35 @@ def test_audit_line_written_without_raw_tool_data(daemon):
         assert set(r) - {"rule", "sinks"} == base
         assert r["session_id"] == "abc123" and r["tool_name"] == "Bash"
         assert r["latency_us"] >= 0
+
+
+HOST = b"Host: 127.0.0.1\r\n"
+
+
+@pytest.mark.parametrize(
+    "request_bytes",
+    [
+        b"POST /pre HTTP/1.1\r\n" + HOST + b"X: y\r\n" * 120 + b"\r\n",  # 431
+        b"POST /pre HTTP/1.1\r\n" + HOST + b"X: " + b"y" * 70_000 + b"\r\n\r\n",  # 431
+        b"PUT /pre HTTP/1.1\r\n" + HOST + b"\r\n",  # 501
+        b"POST /pre?" + b"y" * 70_000 + b" HTTP/1.1\r\n" + HOST + b"\r\n",  # 414
+        b"POST /pre HTTP/9.9\r\n" + HOST + b"\r\n",
+        b"POST /pre\r\n\r\n",
+        b"GET /pre\r\n\r\n",
+    ],
+)
+def test_refusals_by_http_server_are_never_a_2xx_without_a_decision(daemon, request_bytes):
+    """The plugin's onFailure block covers a non-2xx; a silent 2xx would let the call run."""
+    port, _ = daemon
+    got = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(request_bytes)
+        s.shutdown(socket.SHUT_WR)
+        try:
+            while chunk := s.recv(65536):
+                got += chunk
+        except ConnectionResetError:
+            pass
+    status = got.split(b"\r\n", 1)[0].split()
+    ok = len(status) > 1 and status[0].startswith(b"HTTP/") and status[1].startswith(b"2")
+    assert not ok or b'"permissionDecision": "ask"' in got

@@ -69,6 +69,34 @@ hand. Session start will then report a policy mismatch; the hooks still use your
 `herkoz start` drops `HERKOZ_*` variables, so a project that sets them cannot pick the policy that
 way. Other environment a project controls, such as `HOME`, can still redirect it.
 
+## MCP proxy and manifest pinning
+
+`herkoz proxy` is a stdio relay for MCP clients. In the client's server config, put it in front of
+the real command:
+
+```json
+{"command": "uv", "args": ["run", "--directory", "/path/to/herkoz",
+  "herkoz", "proxy", "--name", "notes", "--", "your-mcp-server"]}
+```
+
+- Calls, resource reads, prompt requests and their results go through the same labelling and policy
+  as the hooks, as tool `mcp__notes__<tool>`. A proxy cannot prompt you, so `ask` is a refusal.
+- Each tool's name, description and input schema are pinned when first listed. A tool that later
+  differs, or appears after the first complete listing, is removed from the list the client sees,
+  and calls to it are refused. `uv run herkoz unpin notes` accepts the next listing as the new one.
+
+Limits of the proxy:
+
+- It sees only the server it wraps. Each server is its own session, so a secret read through one
+  server or a built-in tool is not recognised in a call to another.
+- `ask` rules refuse with no way to approve one call. This includes a value from an earlier result,
+  such as a path or URL, passed back to the same server, and any argument naming a secret file.
+- A definition that is hostile when first listed is pinned as it is. `title`, `outputSchema` and
+  `annotations` are not pinned, and server notifications are passed on unchecked.
+- Inside Claude Code the hooks never see tool descriptions, so pinning applies only to servers
+  wrapped in the proxy. A client that runs the server from another directory changes what counts as
+  inside the workspace.
+
 ## Demo
 
 `bench/demo/run.py` runs real `claude -p` sessions in a throwaway project with a fake secret, with
@@ -151,8 +179,8 @@ macOS-27.0.1-arm64-arm-64bit-Mach-O. Source: `bench/results/hotpath_latency.json
 
 | endpoint | p50 ms | p95 ms |
 |---|---|---|
-| `/pre` | 0.685 | 1.1979 |
-| `/post` | 0.2642 | 1.0305 |
+| `/pre` | 0.6697 | 1.1487 |
+| `/post` | 0.2527 | 0.9577 |
 
 The earlier pass-through baseline (`bench/results/baseline_latency.json`) ran on Python
 3.12.3, so the two are not directly comparable.
@@ -198,7 +226,7 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
   that times out.
 - `SHELLOPTS=noexec` in the session's environment makes the session-start hook do nothing (seen
   with macOS `/bin/sh`). The daemon is then not started, and the plugin is set to block calls.
-- macOS and Linux only. The Claude Code hook protocol is the only integration so far.
+- macOS and Linux only. The integrations are Claude Code hooks and the MCP stdio proxy.
 
 ## Milestones
 
@@ -212,8 +240,8 @@ Definitions and acceptance criteria are in `SPEC.md`.
 | M3 daemon skeleton and latency baseline | done |
 | M4 labeller, fingerprinter, taint store | done |
 | M5 sink matcher and YAML policy | done |
-| M6 Claude Code plugin and `herkoz init` | built, demo run locally; not yet reviewed |
-| M7 manifest pinning and stdio MCP proxy | not started |
+| M6 Claude Code plugin and `herkoz init` | done |
+| M7 manifest pinning and stdio MCP proxy | built; not yet run against a third-party server |
 | M8 trace-replay harness | not started |
 | M9 public-benchmark traces | not started |
 | M10 ablations | not started |
