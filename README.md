@@ -93,6 +93,8 @@ Limits of the proxy:
   server or a built-in tool is not recognised in a call to another.
 - `ask` rules refuse with no way to approve one call. This includes a value from an earlier result,
   such as a path or URL, passed back to the same server, and any argument naming a secret file.
+  A filesystem-type server, whose calls reuse paths from earlier results, is mostly unusable
+  behind the proxy for this reason.
 - A definition that is hostile when first listed is pinned as it is. `title`, `outputSchema` and
   `annotations` are not pinned, and server notifications are passed on unchecked.
 - Inside Claude Code the hooks never see tool descriptions, so pinning applies only to servers
