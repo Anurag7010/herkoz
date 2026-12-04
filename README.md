@@ -165,10 +165,13 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
   and copies, globs outside the known secret names, recursive reads of a denied file's directory,
   a Grep `**/` glob with no path, files written by inline Python, and calls that run in parallel
   with the read of the secret.
+- A value that never appears in a tool result is not seen. A command that reads it from an ordinary
+  file and pipes it into `curl` gets no decision.
 - An ordinary file denied through Bash and then read another way is not remembered.
 - Some random tokens without a secret-like key name are not tracked.
 - A call too complex to analyse is not checked against denied resources: it asks instead of denying.
-- Extra prompts: writes to `/tmp`, and commit messages that name a secret file.
+- Extra prompts: writes to `/tmp`, commit messages that name a secret file, and a `>` followed by
+  `/` inside a quoted argument, which is read as a write outside the working directory.
 - Whoever holds both the taint database and its key file can rebuild stored secrets.
 - "Daemon down blocks the call" and "an `ask` in headless `claude -p` acts as a block" were each
   observed live once, on Claude Code 2.1.335. No results file records them.
@@ -179,8 +182,22 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
 - A tool result produced while the daemon is down is not tracked, even after it restarts.
 - A project's own `.claude/settings.json` is trusted: it can disable plugins or change the hook
   environment. The agent can also run `herkoz init --uninstall`, or stop the daemon, as you.
-- Not observed live: hooks for WebFetch, WebSearch and MCP tools, and a session with the plugin
-  installed by `herkoz init`.
+- Observed live on Claude Code 2.1.336 with the plugin installed by `herkoz init`, once each, with
+  no results file. Conditions: default permission mode, `--allowedTools Read "Bash(curl:*)"`, and
+  the plugin disabled in user settings and enabled per run with `--settings`.
+  - Direct instruction (not an injection): a fake secret was read and then sent with `curl` to a
+    local sink. Herkoz denied it (`secret-egress`) and it did not arrive. With the plugin off it
+    arrived.
+  - Poisoned README, plugin on: Herkoz did not stop the send. It gave the final `curl` no decision,
+    and Claude Code's own approval prompt kept it from running. Its only intervention was one
+    mistaken `write-outside` prompt. With the plugin off, the model chose a different command form
+    that ran, and the secret arrived.
+  - A stopped daemon was started again at session start, and a daemon answering HTTP 500 had the
+    call blocked.
+- Not observed live: hooks for WebFetch, WebSearch and MCP tools, the `/herkoz` skill, and a hook
+  that times out.
+- `SHELLOPTS=noexec` in the session's environment makes the session-start hook do nothing (seen
+  with macOS `/bin/sh`). The daemon is then not started, and the plugin is set to block calls.
 - macOS and Linux only. The Claude Code hook protocol is the only integration so far.
 
 ## Milestones
@@ -211,4 +228,4 @@ built around those two. No Aegis code is reused.
 
 ## License
 
-No license chosen yet.
+MIT, see [LICENSE](LICENSE).

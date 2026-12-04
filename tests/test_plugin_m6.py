@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 
 from herkoz import cli
-from herkoz.daemon import make_server
+from herkoz import daemon as daemon_mod
+from herkoz.daemon import build_id, make_server
 
 ROOT = Path(__file__).resolve().parents[1]
 PRE = {
@@ -236,7 +237,7 @@ def impostor():
 
 
 def test_port_held_by_another_program_is_an_error(fake, impostor, monkeypatch):
-    monkeypatch.setattr(cli, "START_TIMEOUT", 0.2)
+    monkeypatch.setattr(cli, "START_TIMEOUT", 0.05)
     assert cli.health(impostor) is None
     with pytest.raises(cli.Failure, match="did not start"):
         cli.start(impostor)
@@ -428,7 +429,7 @@ def test_launcher_ignores_planted_modules(fake, tmp_path):
         capture_output=True,
         text=True,
     )
-    assert p.returncode == 0 and "last audit" not in p.stderr
+    assert p.returncode == 0 and p.stdout.startswith("usage: herkoz audit")
     assert not (bad / "ran").exists()
 
 
@@ -441,7 +442,10 @@ def test_daemon_with_other_code_or_policy_is_not_adopted(fake, tmp_path, capsys)
             with pytest.raises(cli.Failure, match="another policy"):
                 step(s.server_port)
         assert "install herkoz" not in (fake / "calls").read_text()
+        (fake / "plugin").write_text("true")  # so only the daemon can make status fail
         assert cli.status(s.server_port) == 1
+        out = capsys.readouterr().out
+        assert "another policy" in out and "plugin: enabled" in out
     finally:
         s.shutdown()
         s.server_close()
@@ -451,3 +455,79 @@ def test_daemon_without_a_build_is_not_adopted(fake, monkeypatch):
     monkeypatch.setattr(cli, "health", lambda port: {"service": "herkozd", "pid": 5})
     with pytest.raises(cli.Failure, match="other code"):
         cli.start(1)
+
+
+@pytest.mark.parametrize("target", ["mytool", "gone"])  # an existing and a dangling user link
+def test_uninstall_removed_any_symlink_at_the_launcher_path(fake, tmp_path, monkeypatch, target):
+    (tmp_path / "mytool").write_text("mine")
+    link = tmp_path / ".herkoz" / "herkoz"
+    link.symlink_to(tmp_path / target)
+    monkeypatch.setattr(cli, "stop", lambda port: pytest.fail("stopped"))
+    for step in (cli.init, cli.uninstall):
+        with pytest.raises(cli.Failure, match="not a link"):
+            step(1)
+    assert link.is_symlink() and os.readlink(link) == str(tmp_path / target)
+
+
+def test_launcher_was_missing_while_it_was_rewritten(fake, monkeypatch):
+    cli.write_launcher()
+    present = []
+
+    def spying(real):
+        def spy(self, *a, **kw):
+            out = real(self, *a, **kw)
+            present.append(os.access(cli.launcher(), os.X_OK))  # False when missing
+            return out
+
+        return spy
+
+    for name in ("unlink", "replace", "write_text", "chmod"):
+        monkeypatch.setattr(Path, name, spying(getattr(Path, name)))
+    cli.write_launcher()
+    assert present and all(present)
+
+
+def test_build_ignored_code_changes_and_broke_on_lock_files(tmp_path, monkeypatch):
+    package = tmp_path / "pkg"
+    (package / "daemon").mkdir(parents=True)
+    code = package / "daemon" / "__init__.py"
+    code.write_text("A = 1")
+    rules = tmp_path / "policy.yaml"
+    rules.write_text("rules")
+    monkeypatch.setattr(daemon_mod, "__file__", str(code))
+    first = build_id(rules)
+    (package / ".#x.py").symlink_to("user@host.123")  # an Emacs lock file dangles
+    (package / ".hidden.py").write_text("x")
+    assert build_id(rules) == first
+    code.write_text("A = 2")
+    assert build_id(rules) != first
+
+
+@pytest.mark.parametrize("running, said", [(True, "stopped"), (False, "was not running")])
+def test_stop_subcommand_was_untested(monkeypatch, capsys, running, said):
+    calls = []
+    monkeypatch.setattr(cli, "stop", lambda: calls.append(1) or running)
+    assert cli.main(["stop"]) == 0
+    assert calls == [1] and said in capsys.readouterr().out
+
+
+def test_headers_ended_early_by_a_bare_cr_hid_an_origin(server):
+    """A bare CR ends header parsing without a defect: what follows must not be ignored."""
+    lines = b"Host: 127.0.0.1\r\r\nOrigin: https://evil.example\r\n"
+    status, data = raw(server, b"POST /pre HTTP/1.1\r\n" + lines, json.dumps(PRE).encode())
+    assert status == 200 and data["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert audit_text(server) == ""
+
+
+@pytest.mark.parametrize("line", [b"POST /nope", b"GET /nope", b"GET /health"])
+def test_unread_body_was_parsed_as_the_next_request(server, line):
+    inner = b"POST /post HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}"
+    head = line + b" HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n" % len(inner)
+    with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as s:
+        s.sendall(head + inner)
+        s.shutdown(socket.SHUT_WR)
+        got = b""
+        while chunk := s.recv(65536):
+            got += chunk
+    assert got.count(b"HTTP/1.1 ") == 1
+    assert audit_text(server) == "" and server.degraded == set()

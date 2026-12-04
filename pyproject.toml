@@ -12,7 +12,13 @@ herkoz = "herkoz.cli:main"
 herkozd = "herkoz.daemon:main"
 
 [dependency-groups]
-dev = ["pytest", "hypothesis", "ruff", "jsonschema"]
+dev = [
+    "pytest",
+    "hypothesis",
+    "ruff",
+    "jsonschema",
+    "pytest-xdist>=3.8.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.8,<0.12"]
@@ -27,3 +33,5 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Serial runs exceed the 10 s budget. loadfile keeps each file in one process.
+addopts = "-n auto --dist loadfile"

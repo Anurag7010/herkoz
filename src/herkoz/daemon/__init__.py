@@ -1,8 +1,10 @@
 """herkozd: local HTTP daemon receiving Claude Code PreToolUse / PostToolUse hooks.
 
 /pre decides from taint hits, sinks and policy; /post labels the result and records fingerprints.
-A benign call gets an empty object (no decision), so Claude Code's own prompts still apply. Every
-/pre failure answers 2xx `ask`: a non-2xx reply may let the call through.
+A benign call gets an empty object (no decision), so Claude Code's own prompts still apply. A
+failure while handling POST /pre, or a request this module rejects on a /pre path, answers 2xx
+`ask`. Other replies are not 2xx: what http.server refuses itself (431, 501), GET, and spellings
+such as /PRE. For those the plugin relies on PreToolUse `onFailure: "block"`.
 
 Hook contract (https://code.claude.com/docs/en/hooks, checked 2026-12-03):
 - `type: "http"` hooks POST the hook's JSON input with Content-Type application/json and read
@@ -55,13 +57,20 @@ ALL_SESSIONS = ""  # degraded mark used when the session of a bad /post is unkno
 def build_id(policy_path: Path) -> str:
     """Identifies code plus policy, so a daemon running something else is not adopted."""
     h = hashlib.sha256()
-    for path in [*sorted(Path(__file__).resolve().parents[1].rglob("*.py")), policy_path]:
+    # Hidden names are editor lock files: not importable, and they may dangle.
+    # shortcut: hashed at server start, not at import, so an edit in that instant goes unseen.
+    code = sorted(
+        p
+        for p in Path(__file__).resolve().parents[1].rglob("*.py")
+        if p.is_file() and not p.name.startswith(".")
+    )
+    for path in [*code, policy_path]:
         h.update(hashlib.sha256(Path(path).read_bytes()).digest())
     return h.hexdigest()[:16]
 
 
 def _hook(path: str) -> str:
-    """`pre` or `post` when the path is a hook path, however misspelled (`/pre/`, `/pre?x`)."""
+    """`pre` or `post` when the first path segment is exactly that (`/pre/`, `/pre?x`, `/pre/x`)."""
     first = path.lstrip("/").replace("?", "/").split("/")[0]
     return first if first in ("pre", "post") else ""
 
@@ -156,11 +165,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST":
             self._drain()
 
+    def _not_found(self) -> None:
+        # The body is unread: on an open connection it would be parsed as the next request.
+        self.close_connection = True
+        self._reply(404, {"error": "not found"})
+        self._drain()
+
     def do_GET(self):
+        self.close_connection = True  # a GET body is never read either
         if not self._local():
             self._reject()
         elif self.path != "/health":
-            self._reply(404, {"error": "not found"})
+            self._not_found()
         else:
             self._reply(200, {"service": SERVICE, "pid": os.getpid(), "build": self.server.build})
 
@@ -173,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
             if _hook(self.path) == "pre":
                 self._reject()
                 return
-            self._reply(404, {"error": "not found"})
+            self._not_found()
             return
         payload, keep = {}, self.close_connection
         try:
