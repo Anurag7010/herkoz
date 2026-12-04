@@ -432,6 +432,14 @@ def test_a_url_from_the_server_is_untrusted_but_its_own_cursor_is_not(relay):
     assert forward is None and "untrusted-egress" in json.loads(reply)["error"]["message"]
 
 
+def test_an_issued_cursor_holding_a_secret_is_still_not_sent_back(relay):
+    listing(relay, 1, [SEND], nextCursor=FAKE_KEY)
+    assert FAKE_KEY in relay.cursors
+    page = line(id=2, method="tools/list", params={"cursor": FAKE_KEY})
+    forward, reply = relay.from_client(page)
+    assert forward is None and "secret-egress" in json.loads(reply)["error"]["message"]
+
+
 # ---------------------------------------------------------------- listing walks
 
 
