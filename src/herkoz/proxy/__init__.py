@@ -13,14 +13,18 @@ Otherwise the sender gets a JSON-RPC error, or the message is dropped (notificat
 - Only the methods listed below pass, rebuilt from their JSON-RPC members, so the other side reads
   what was checked (duplicate keys and extra members cannot differ). Batches are not forwarded.
 - Client to server: every string at any depth is searched for secrets seen in this session, and
-  the whole params go through the policy. A cursor the server itself issued skips only the latter.
+  the whole params go through the policy, which also sees what the hooks would (a call's
+  arguments; otherwise params without `_meta`), and the stricter decision wins. A cursor the
+  server itself issued skips only the policy.
 - Server to client: a response passes only if its id matches, in type and value, a forwarded
-  request still waiting. Every string of a forwarded message is recorded as untrusted first.
+  request still waiting. Every string of a forwarded message is recorded as untrusted first,
+  except long base64 runs (`herkoz.daemon.BLOB`) in a result not labelled secret.
 - Server requests (sampling, elicitation, roots) are refused; only `ping` is answered, by the
   proxy. So no client response is ever forwarded. Tasks (`tasks/*`) are not supported.
 
 An MCP proxy cannot prompt the user, so `ask` is a refusal, like `deny`. No tool is called until
-one listing has reached its last page; changed tools are removed from what the client sees.
+this run has seen a listing reach its last page. Changed tools are removed from what the client
+sees.
 """
 
 import json
@@ -71,6 +75,7 @@ SERVER_NOTIFICATIONS = (
     "notifications/elicitation/complete",
 )
 STOP_TIMEOUT = 5.0
+STRICTNESS = {"allow": 0, "pass": 0, "ask": 1, "deny": 2}
 
 
 def _encode(message: dict) -> bytes:
@@ -127,6 +132,7 @@ class Proxy:
         self.pending: dict[str, tuple] = {}  # JSON of the id -> (method, payload, cursor)
         self.cursors: set[str] = set()  # nextCursor values this server has issued
         self.walk: dict | None = None  # the tools/list pages seen so far
+        self.complete = False  # a walk of this run has reached its last page
         self.messages = 0
         self.lock = threading.Lock()
 
@@ -190,6 +196,12 @@ class Proxy:
                 cursor = params.get("cursor")
                 if cursor in self.cursors:  # opaque and the server's own
                     view = {k: v for k, v in params.items() if k != "cursor"}
+            # What the hooks would show the policy: a rule anchored on it must still match.
+            plain = (
+                arguments
+                if method == "tools/call"
+                else {k: v for k, v in view.items() if k != "_meta"}
+            )
             key = json.dumps(message.get("id"))
             if "id" in message and key in self.pending:
                 raise ValueError("request id already in use")
@@ -200,7 +212,11 @@ class Proxy:
             else:
                 hits = self.engine.store.hits(self.session, everything)
                 secret = any(h.kind == "secret" for h in hits)
-                result = self.engine.pre(payload)  # also remembers what a deny was aimed at
+                # Each also remembers what its deny was aimed at. A tie keeps the first.
+                result = max(
+                    (self.engine.pre({**payload, "tool_input": v}) for v in (plain, view)),
+                    key=lambda r: STRICTNESS[r["decision"]],
+                )
                 if result["decision"] in ("allow", "pass"):
                     result = self._refusal(method, tool, secret) or result
         except Exception as e:  # only the type: a message may hold input
@@ -232,8 +248,8 @@ class Proxy:
             rule, why = "secret-egress", "the message holds a secret seen in this session"
         elif method != "tools/call":
             return None
-        elif not self.engine.pins.listed(self.name):
-            rule, why = "unlisted-tool", "no tool listing has reached its last page yet"
+        elif not self.complete:
+            rule, why = "unlisted-tool", "no tool listing of this run has reached its last page"
         elif (state := self.engine.pins.state(self.name, tool)) is None:
             rule, why = "unlisted-tool", "this tool was never listed"
         elif state:
@@ -312,6 +328,7 @@ class Proxy:
             pins = self.engine.pins
             if walk is not None and next_cursor is None:
                 changed = pins.observe(self.name, walk["tools"], last_page=True)
+                self.complete = True
             elif pins.listed(self.name):  # already pinned: judge each page as it comes
                 changed = pins.observe(self.name, tools, last_page=False)
             else:

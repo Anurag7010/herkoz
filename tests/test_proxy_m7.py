@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -161,7 +162,7 @@ def test_a_tool_name_reaches_the_policy_as_it_is(relay, monkeypatch):
     )
     relay.from_client(call(1, "a/b"))
     relay.from_client(line(id=2, method="resources/templates/list"))
-    assert seen == ["mcp__notes__a/b", "mcp__notes__resources_templates_list"]
+    assert seen[::2] == ["mcp__notes__a/b", "mcp__notes__resources_templates_list"]  # 2 views
 
 
 def test_a_call_to_a_tool_never_listed_is_refused(relay):
@@ -440,6 +441,56 @@ def test_an_issued_cursor_holding_a_secret_is_still_not_sent_back(relay):
     assert forward is None and "secret-egress" in json.loads(reply)["error"]["message"]
 
 
+ANCHORED = """default: ask
+rules:
+  - id: etc
+    when: {tools: ['mcp__*'], args: '^/etc/'}
+    decision: deny
+  - id: prod
+    when: {tools: ['mcp__*'], args: '\\.prod$'}
+    decision: deny
+  - id: ok
+    when: {tools: ['mcp__*']}
+    decision: pass
+"""
+
+
+@pytest.mark.parametrize(
+    "message, rule",
+    [
+        (("tools/call", {"name": "search", "arguments": {"path": "/etc/hosts"}}), "etc"),
+        (
+            ("tools/call", {"name": "search", "arguments": {"db": "x.prod"}, "_meta": {"t": 7}}),
+            "prod",
+        ),
+        (("resources/read", {"uri": "x.prod", "_meta": {"t": 7}}), "prod"),
+        (("tools/call", {"name": "search", "arguments": {}, "_meta": {"t": "x.prod"}}), "prod"),
+    ],
+)
+def test_an_anchored_rule_matches_what_the_hooks_would_see_and_the_rest(tmp_path, message, rule):
+    (tmp_path / "p.yaml").write_text(ANCHORED)
+    engine = Engine(tmp_path / "taint.db", tmp_path / "p.yaml", pinning=True)
+    relay = proxy.Proxy("notes", engine, AuditLog(tmp_path / "audit.jsonl"))
+    listing(relay, 1, [SEARCH])
+    assert forwarded(relay, call(2, "search", {"path": "/work/a"}))
+    method, params = message
+    forward, reply = relay.from_client(line(id=3, method=method, params=params))
+    assert forward is None and f"herkoz [{rule}]".encode() in reply
+    assert len((tmp_path / "audit.jsonl").read_text().splitlines()) == 3  # one per message
+    relay.audit.close()
+    engine.close()
+
+
+def test_each_run_needs_its_own_complete_listing(relay):
+    listing(relay, 1, [SEARCH])
+    again = proxy.Proxy("notes", relay.engine, relay.audit)
+    assert "of this run" in refusal(again, call(1, "search"))
+    listing(again, 2, [SEARCH], nextCursor="more")
+    assert "of this run" in refusal(again, call(3, "search"))
+    listing(again, 4, [], cursor="more")
+    assert forwarded(again, call(5, "search"))
+
+
 # ---------------------------------------------------------------- listing walks
 
 
@@ -530,6 +581,27 @@ def test_a_damaged_pin_file_does_not_stop_the_daemon_and_unpin_moves_it(tmp_path
     assert [p.read_bytes()[:7] for p in directory.glob("pins.db.damaged-*")] == [b"garbage"]
     pins = PinStore(directory / "pins.db")
     assert pins.listed("notes") is False
+    pins.close()
+
+
+def locked(*a, **kw):
+    raise sqlite3.OperationalError("database is locked")
+
+
+@pytest.mark.parametrize("command", [["unpin", "notes"], ["proxy", "--name", "notes", "--", "s"]])
+def test_a_locked_pin_file_is_not_treated_as_damaged(tmp_path, monkeypatch, capsys, command):
+    directory = state(tmp_path, monkeypatch)
+    pins = PinStore(directory / "pins.db")
+    pins.observe("other", [SEARCH])
+    pins.close()
+    monkeypatch.setattr(cli, "PinStore", locked)
+    monkeypatch.setattr(proxy, "run", boom)
+    assert cli.main(command) == 1
+    err = capsys.readouterr().err
+    assert "locked" in err and "damaged" not in err and "unpin" not in err
+    assert list(directory.glob("pins.db*")) == [directory / "pins.db"]
+    pins = PinStore(directory / "pins.db")
+    assert pins.listed("other")
     pins.close()
 
 

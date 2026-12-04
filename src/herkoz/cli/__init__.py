@@ -294,11 +294,17 @@ def run_proxy(name: str, command: list[str]) -> int:
     state_dir().mkdir(mode=0o700, exist_ok=True)
     log = AuditLog(state_dir() / "audit.jsonl")
     try:  # before the server is started: a broken policy or state must not run unchecked
+        PinStore(state_dir() / "pins.db").close()
+    except sqlite3.OperationalError as e:  # locked or unreadable, not damaged
+        raise Failure(f"cannot open pins.db: {e}") from None
+    except sqlite3.DatabaseError as e:
+        raise Failure(f"pins.db is damaged: {e} (herkoz unpin {name} moves it aside)") from None
+    try:
         engine = Engine(state_dir() / "taint.db", configured_policy(), pinning=True)
     except policy.PolicyError as e:
         raise Failure(str(e)) from None
     except sqlite3.DatabaseError as e:
-        raise Failure(f"cannot open state: {e} (a damaged pins.db: herkoz unpin {name})") from None
+        raise Failure(f"cannot open state in {state_dir()}: {e}") from None
     try:
         return proxy.run(proxy.Proxy(name, engine, log), command)
     finally:
@@ -315,6 +321,8 @@ def unpin(name: str) -> int:
             n = pins.reset(name)
         finally:
             pins.close()
+    except sqlite3.OperationalError as e:  # locked or unreadable: keep the pins
+        raise Failure(f"cannot open pins.db: {e}; nothing was changed") from None
     except sqlite3.DatabaseError:
         aside = path.with_name(f"pins.db.damaged-{time.time_ns()}")
         path.rename(aside)

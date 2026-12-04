@@ -85,14 +85,18 @@ A message crosses the proxy only if the proxy understood it and checked or recor
 - Messages to the server: every string, at any depth, is searched for secrets seen in this session
   (a hit is refused whatever the policy says), and the params go through the same policy as the
   hooks, as tool `mcp__notes__<tool>` for calls and `mcp__notes__<method>` otherwise
-  (`tools_list`, `resources_read`). `HERKOZ_POLICY` selects the file, as for the daemon; an
-  invalid one stops the proxy before the server starts. A policy that denies `mcp__*` therefore
+  (`tools_list`, `resources_read`). The policy also sees what the hooks would (a call's arguments;
+  otherwise params without `_meta`), and the stricter decision wins. `HERKOZ_POLICY` selects the
+  file, as for the daemon, and the proxy takes it from the environment the MCP client starts it
+  with, so a project setting that reaches that environment can choose the policy. A custom policy
+  can loosen policy rules, never the secret, listing or pin refusals. An invalid policy stops the
+  proxy before the server starts. A policy that denies `mcp__*` therefore
   refuses `initialize` too. A proxy cannot prompt you, so `ask` is a refusal.
 - Messages from the server: recorded as untrusted before the client sees them. A response passes
   only if its id matches a waiting request in type and value. A message that cannot be recorded
-  whole is not forwarded.
+  is not forwarded, with one exception under the limits below.
 - Each tool's name, description and input schema are pinned once a listing reaches its last page
-  (at most 100 pages); until then every call is refused. A tool that later differs, or appears
+  (at most 100 pages). Each run of the proxy refuses every call until it has seen such a listing. A tool that later differs, or appears
   after that, is removed from the list the client sees, and calls to it are refused.
   `uv run herkoz unpin notes` accepts the next listing as the new one.
 
@@ -115,6 +119,8 @@ Limits of the proxy:
 - Pinning applies only to servers wrapped in the proxy: the Claude Code hooks never see tool
   descriptions, and the daemon keeps no pins. A client that runs the server from another directory
   changes what counts as inside the workspace.
+- In a result not labelled secret, a run of 10,000 or more base64 characters (an image, say;
+  `BLOB` in `herkoz.daemon`) is forwarded without being recorded.
 - Tested against a toy server only. Forwarding a real third-party MCP server has not been run.
 
 ## Demo
