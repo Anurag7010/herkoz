@@ -235,17 +235,13 @@ def _fields(payload: dict) -> tuple[str, str, dict, str]:
     return sid, tool, tool_input, cwd
 
 
-class HerkozServer(ThreadingHTTPServer):
-    daemon_threads = True
-    request_queue_size = 128  # default 5 resets bursts of parallel calls, which fails open
+class Engine:
+    """The decision core without HTTP: policy, taint store and degraded sessions."""
 
-    def __init__(self, port: int, audit_path: Path, db_path: Path, policy_path: Path):
-        self.build = build_id(policy_path)
+    def __init__(self, db_path: Path, policy_path: Path):
         self.policy = policy.load(policy_path)  # invalid policy: refuse to start
-        self.audit = AuditLog(audit_path)
         self.store = TaintStore(str(db_path))
         self.degraded: set[str] = set()  # kept in memory too, in case the store itself fails
-        super().__init__(("127.0.0.1", port), Handler)
 
     def degrade(self, session_id: str) -> None:
         self.degraded.add(session_id)
@@ -322,14 +318,36 @@ class HerkozServer(ThreadingHTTPServer):
         self.store.record(sid, str(payload.get("tool_use_id")), lab, fps)
         return {"decision": None, "taint": [lab.trust]}
 
-    def server_close(self):
-        super().server_close()
-        self.audit.close()
+    def close(self) -> None:
         self.store.close()
 
 
+class HerkozServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128  # default 5 resets bursts of parallel calls, which fails open
+
+    def __init__(
+        self, port: int, audit_path: Path, db_path: Path, policy_path: Path, listen: bool = True
+    ):
+        self.build = build_id(policy_path)
+        self.audit = AuditLog(audit_path)  # creates the state directory
+        self.engine = Engine(db_path, policy_path)
+        self.store, self.degraded = self.engine.store, self.engine.degraded
+        self.pre, self.post = self.engine.pre, self.engine.post
+        self.degrade = self.engine.degrade
+        super().__init__(("127.0.0.1", port), Handler, bind_and_activate=listen)
+
+    def server_close(self):
+        super().server_close()
+        self.audit.close()
+        self.engine.close()
+
+
 def make_server(
-    port: int | None = None, audit_path: Path | None = None, policy_path: Path | None = None
+    port: int | None = None,
+    audit_path: Path | None = None,
+    policy_path: Path | None = None,
+    listen: bool = True,
 ) -> HerkozServer:
     if port is None:
         port = int(os.environ.get("HERKOZ_PORT", DEFAULT_PORT))
@@ -339,7 +357,8 @@ def make_server(
         )
     if policy_path is None:
         policy_path = Path(os.environ.get("HERKOZ_POLICY", policy.DEFAULT))
-    return HerkozServer(port, audit_path, audit_path.with_name("taint.db"), policy_path)
+    db_path = audit_path.with_name("taint.db")
+    return HerkozServer(port, audit_path, db_path, policy_path, listen)
 
 
 def main() -> None:
