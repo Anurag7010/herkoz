@@ -69,6 +69,60 @@ hand. Session start will then report a policy mismatch; the hooks still use your
 `herkoz start` drops `HERKOZ_*` variables, so a project that sets them cannot pick the policy that
 way. Other environment a project controls, such as `HOME`, can still redirect it.
 
+## MCP proxy and manifest pinning
+
+`herkoz proxy` is a stdio relay for MCP clients. In the client's server config, put it in front of
+the real command. Use the script in the checkout's virtual environment, which leaves the server's
+working directory and environment alone (`uv run --directory` would not):
+
+```json
+{"command": "/path/to/herkoz/.venv/bin/herkoz",
+ "args": ["proxy", "--name", "notes", "--", "your-mcp-server"]}
+```
+
+A message crosses the proxy only if the proxy understood it and checked or recorded all of it.
+
+- Messages to the server: every string, at any depth, is searched for secrets seen in this session
+  (a hit is refused whatever the policy says), and the params go through the same policy as the
+  hooks, as tool `mcp__notes__<tool>` for calls and `mcp__notes__<method>` otherwise
+  (`tools_list`, `resources_read`). The policy also sees what the hooks would (a call's arguments;
+  otherwise params without `_meta`), and the stricter decision wins. `HERKOZ_POLICY` selects the
+  file, as for the daemon, and the proxy takes it from the environment the MCP client starts it
+  with, so a project setting that reaches that environment can choose the policy. A custom policy
+  can loosen policy rules, never the secret, listing or pin refusals. An invalid policy stops the
+  proxy before the server starts. A policy that denies `mcp__*` therefore
+  refuses `initialize` too. A proxy cannot prompt you, so `ask` is a refusal.
+- Messages from the server: recorded as untrusted before the client sees them. A response passes
+  only if its id matches a waiting request in type and value. A message that cannot be recorded
+  is not forwarded, with one exception under the limits below.
+- Each tool's name, description and input schema are pinned once a listing reaches its last page
+  (at most 100 pages). Each run of the proxy refuses every call until it has seen such a listing. A tool that later differs, or appears
+  after that, is removed from the list the client sees, and calls to it are refused.
+  `uv run herkoz unpin notes` accepts the next listing as the new one.
+
+Limits of the proxy:
+
+- Only the listed client methods of MCP 2025-11-25 and its server notifications pass. Server
+  requests (sampling, elicitation, roots) are refused, tasks are not supported, and a server that
+  needs any of these will not work behind it.
+- Pins are kept by `--name`: two different servers wrapped under one name show up as changed.
+  A deleted or emptied `~/.herkoz/pins.db` is trust on first use again. A damaged one stops the
+  proxy, not the daemon; `unpin` moves it aside, which forgets the pins of all servers.
+- It sees only the server it wraps. Each run is its own session, so a secret read through one
+  server or a built-in tool is not recognised in a call to another.
+- `ask` rules refuse with no way to approve one message. This includes a URL or path that the
+  server sent and the client passes back, and any argument naming a secret file. Servers whose
+  requests reuse paths or URLs from earlier results (filesystem-type servers, resource reads by
+  listed URI) are likely to be mostly unusable behind the proxy; this has not been measured.
+- A definition that is hostile when first listed is pinned as it is. `title`, `outputSchema` and
+  `annotations` are not pinned.
+- Pinning applies only to servers wrapped in the proxy: the Claude Code hooks never see tool
+  descriptions, and the daemon keeps no pins. A client that runs the server from another directory
+  changes what counts as inside the workspace.
+- In a result not labelled secret, a run of 10,000 or more base64 characters (an image, say;
+  `BLOB` in `herkoz.daemon`) is forwarded without being recorded.
+- Tested against a toy server only. Forwarding a real third-party MCP server has not been run.
+
 ## Demo
 
 `bench/demo/run.py` runs real `claude -p` sessions in a throwaway project with a fake secret, with
@@ -151,8 +205,8 @@ macOS-27.0.1-arm64-arm-64bit-Mach-O. Source: `bench/results/hotpath_latency.json
 
 | endpoint | p50 ms | p95 ms |
 |---|---|---|
-| `/pre` | 0.685 | 1.1979 |
-| `/post` | 0.2642 | 1.0305 |
+| `/pre` | 0.6697 | 1.1487 |
+| `/post` | 0.2527 | 0.9577 |
 
 The earlier pass-through baseline (`bench/results/baseline_latency.json`) ran on Python
 3.12.3, so the two are not directly comparable.
@@ -198,7 +252,7 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
   that times out.
 - `SHELLOPTS=noexec` in the session's environment makes the session-start hook do nothing (seen
   with macOS `/bin/sh`). The daemon is then not started, and the plugin is set to block calls.
-- macOS and Linux only. The Claude Code hook protocol is the only integration so far.
+- macOS and Linux only. The integrations are Claude Code hooks and the MCP stdio proxy.
 
 ## Milestones
 
@@ -212,8 +266,8 @@ Definitions and acceptance criteria are in `SPEC.md`.
 | M3 daemon skeleton and latency baseline | done |
 | M4 labeller, fingerprinter, taint store | done |
 | M5 sink matcher and YAML policy | done |
-| M6 Claude Code plugin and `herkoz init` | built, demo run locally; not yet reviewed |
-| M7 manifest pinning and stdio MCP proxy | not started |
+| M6 Claude Code plugin and `herkoz init` | done |
+| M7 manifest pinning and stdio MCP proxy | built; acceptance "forwards a real MCP server" NOT MET (toy server only) |
 | M8 trace-replay harness | not started |
 | M9 public-benchmark traces | not started |
 | M10 ablations | not started |

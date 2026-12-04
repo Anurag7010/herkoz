@@ -11,6 +11,10 @@ rules:
     when: {taint: [secret], sinks: [egress]}
     decision: deny
     reason: a secret seen earlier in this session would leave the machine
+  - id: manifest-changed
+    when: {pin_changed: true}
+    decision: ask
+    reason: this MCP tool's description or schema changed since it was first seen
   - id: degraded-sink
     when: {degraded: true, sinks: [egress, write_outside]}
     decision: ask

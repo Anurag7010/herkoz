@@ -13,7 +13,7 @@ import yaml
 DEFAULT = Path(__file__).with_name("default.yaml")
 DECISIONS = {"allow", "ask", "deny", "pass"}
 CHOICES = {"taint": {"secret", "untrusted"}, "sinks": {"egress", "write_outside"}}
-FLAGS = {"denied", "degraded", "secret_path"}
+FLAGS = {"denied", "degraded", "secret_path", "pin_changed"}
 
 
 class PolicyError(ValueError):
@@ -29,6 +29,7 @@ class Call:
     denied: bool
     degraded: bool
     secret_path: bool
+    pin_changed: bool = False
 
 
 @dataclass(frozen=True)

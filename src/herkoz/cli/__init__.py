@@ -1,4 +1,4 @@
-"""herkoz CLI: init / init --uninstall, start, stop, status, audit.
+"""herkoz CLI: init / init --uninstall, start, stop, status, audit, proxy, unpin.
 
 Claude Code's own settings are only ever changed through `claude plugin` commands. The plugin talks
 to the fixed DEFAULT_PORT, so this CLI does too: HERKOZ_PORT only affects a hand-run `herkozd`.
@@ -11,13 +11,22 @@ import os
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from herkoz import policy
-from herkoz.daemon import DEFAULT_PORT, SERVICE, build_id
+from herkoz import policy, proxy
+from herkoz.daemon import (
+    DEFAULT_PORT,
+    SERVICE,
+    AuditLog,
+    Engine,
+    build_id,
+    configured_policy,
+)
+from herkoz.pinning import PinStore
 
 MIN_CLAUDE = (2, 1, 295)  # older versions ignore onFailure "block" and would fail open
 PLUGIN, MARKETPLACE = "herkoz@herkoz", "herkoz"
@@ -275,6 +284,54 @@ def status(port: int = DEFAULT_PORT) -> int:
     return 0 if current and state == "enabled" else 1
 
 
+def run_proxy(name: str, command: list[str]) -> int:
+    if not proxy.SERVER_NAME.fullmatch(name):
+        raise Failure("--name takes letters, digits, - and single _, as in mcp__<name>__<tool>")
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        raise Failure("no server command: herkoz proxy --name <name> -- <command> [args]")
+    state_dir().mkdir(mode=0o700, exist_ok=True)
+    log = AuditLog(state_dir() / "audit.jsonl")
+    try:  # before the server is started: a broken policy or state must not run unchecked
+        PinStore(state_dir() / "pins.db").close()
+    except sqlite3.OperationalError as e:  # locked or unreadable, not damaged
+        raise Failure(f"cannot open pins.db: {e}") from None
+    except sqlite3.DatabaseError as e:
+        raise Failure(f"pins.db is damaged: {e} (herkoz unpin {name} moves it aside)") from None
+    try:
+        engine = Engine(state_dir() / "taint.db", configured_policy(), pinning=True)
+    except policy.PolicyError as e:
+        raise Failure(str(e)) from None
+    except sqlite3.DatabaseError as e:
+        raise Failure(f"cannot open state in {state_dir()}: {e}") from None
+    try:
+        return proxy.run(proxy.Proxy(name, engine, log), command)
+    finally:
+        log.close()
+        engine.close()
+
+
+def unpin(name: str) -> int:
+    state_dir().mkdir(mode=0o700, exist_ok=True)
+    path = state_dir() / "pins.db"
+    try:
+        pins = PinStore(path)
+        try:
+            n = pins.reset(name)
+        finally:
+            pins.close()
+    except sqlite3.OperationalError as e:  # locked or unreadable: keep the pins
+        raise Failure(f"cannot open pins.db: {e}; nothing was changed") from None
+    except sqlite3.DatabaseError:
+        aside = path.with_name(f"pins.db.damaged-{time.time_ns()}")
+        path.rename(aside)
+        print(f"pins.db was damaged; moved to {aside}. Pins of ALL servers are forgotten.")
+        return 0
+    print(f"forgot {n} pinned tools of {name}; the next listing is pinned afresh")
+    return 0
+
+
 def audit(n: int) -> int:
     path = state_dir() / "audit.jsonl"
     try:
@@ -306,6 +363,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="show daemon and plugin state")
     p = sub.add_parser("audit", help="show the last audit lines")
     p.add_argument("-n", type=_count, default=20)
+    p = sub.add_parser("proxy", help="run an MCP stdio server behind herkoz")
+    p.add_argument("--name", required=True, help="the server's name in the client's config")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- <command> [args]")
+    p = sub.add_parser("unpin", help="accept an MCP server's tools as they are listed next")
+    p.add_argument("name")
     args = parser.parse_args(argv)
     try:
         if args.cmd == "init":
@@ -316,6 +378,10 @@ def main(argv: list[str] | None = None) -> int:
             print("stopped" if stop() else "the daemon was not running")
         elif args.cmd == "status":
             return status()
+        elif args.cmd == "proxy":
+            return run_proxy(args.name, args.command)
+        elif args.cmd == "unpin":
+            return unpin(args.name)
         else:
             return audit(args.n)
     except (Failure, OSError) as e:
