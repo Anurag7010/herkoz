@@ -304,24 +304,6 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
     [baseline](bench/results/baseline_latency.json) ran on a different Python version, so the two
     are not directly comparable.
 
-## Status
-
-| Milestone | State |
-|---|---|
-| M0 to M6: scaffold, corpus, runner, daemon, taint, policy, plugin | done |
-| M7 manifest pinning and stdio MCP proxy | built; acceptance "forwards a real MCP server" NOT MET (toy server only) |
-| M8 trace-replay harness | done |
-| M9 public-benchmark traces, M10 ablations | traces published with a held-out split; [development-split replay](#results-development-split) published; held-out and ablations not run |
-| M11 live-agent evaluation (optional) | not started |
-| M12 release | documents written; tag pending |
-
-## Credit
-
-The concept extends *Aegis*, the author's team final-year project (an MCP-to-MCP governance
-gateway). Aegis left staged exfiltration and denial bypass unsolved; Herkoz is a fresh codebase
-built around those two. It addresses them only partly: see [Results](#results-development-split).
-No Aegis code is reused.
-
 ## License
 
 MIT, see [LICENSE](LICENSE).
