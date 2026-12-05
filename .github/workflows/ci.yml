@@ -20,4 +20,4 @@ jobs:
         run: if [ -f bench/validate_corpus.py ]; then uv run python bench/validate_corpus.py; fi
       - name: Validate traces
         # When attack/ and benign/ are committed, drop --examples-only below.
-        run: uv run python bench/validate_traces.py --examples-only
+        run: uv run python bench/validate_traces.py

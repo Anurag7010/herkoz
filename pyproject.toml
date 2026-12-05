@@ -27,6 +27,8 @@ build-backend = "uv_build"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Kept byte for byte as it was run to make the held-out split.
+extend-exclude = ["bench/traces/split.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
