@@ -16,6 +16,7 @@ bench:
 replay:
 	uv run python bench/validate_traces.py
 	uv run herkoz replay bench/traces --out bench/results/replay.json
+	uv run python bench/summarize_replay.py bench/results/replay.json
 
 # Development split only. Needs bench/fetch_guards.py once, for the guard baseline.
 ablations:

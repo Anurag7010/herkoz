@@ -6,7 +6,7 @@
     {
       "name": "herkoz",
       "source": "./plugin",
-      "description": "Blocks secret and untrusted data from reaching dangerous tool calls"
+      "description": "Experimental: aims to block secret and untrusted data from reaching dangerous tool calls"
     }
   ]
 }

@@ -1,6 +1,6 @@
 {
   "name": "herkoz",
   "version": "0.0.1",
-  "description": "Blocks secret and untrusted data from reaching dangerous tool calls",
+  "description": "Experimental: aims to block secret and untrusted data from reaching dangerous tool calls",
   "author": {"name": "Anurag7010"}
 }
