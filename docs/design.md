@@ -119,7 +119,8 @@ Hook input and output fields follow the Claude Code hooks documentation
 
 ## 7. Evaluation plan
 
-Not published yet.
+Development-split results are in the [README](../README.md#results-development-split). The
+held-out split and the ablations have not been run.
 
 | Metric | How | Baseline |
 |---|---|---|

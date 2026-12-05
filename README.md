@@ -1,8 +1,8 @@
 # Herkoz
 
 A provenance-aware tool-call firewall for coding agents. Herkoz remembers where data came from
-across tool calls, and stops secret or untrusted data from reaching a dangerous action. No LLM
-takes part in the decision.
+across tool calls, and aims to stop secret or untrusted data from reaching a dangerous action. No
+LLM takes part in the decision.
 
 Status: early development (0.0.1), experimental. It is not a replacement for a sandbox or for the
 agent's permission prompts. [Results](#results-development-split) cover the development split only,
@@ -157,7 +157,8 @@ uv run herkoz replay bench/traces/examples --out result.json
 
 The commands above run on the examples only. The attack and benign trace sets are published under
 [bench/traces/](bench/traces/) with a held-out split. `make replay` replays the development split
-(every trace outside `heldout/`) and writes `bench/results/replay.json`.
+(every trace outside `heldout/` and `examples/`) and writes `bench/results/replay.json` and
+`bench/results/replay_summary.json`.
 
 Each trace gets a fresh taint store and fresh pins, and `~` means `/home/dev`. The model is the
 plugin's hooks plus `herkoz proxy` in front of every MCP server the trace uses:
@@ -185,6 +186,12 @@ listing every miss and false positive by class,
 
 `deny` is the headline column. The other column also counts `ask` as a stop, which holds only if the
 user refuses. Each cell is count, rate and 95% bootstrap interval.
+
+Both columns include stops made by `herkoz proxy`. The proxy cannot prompt, so where it would ask,
+for a changed tool definition (`manifest-changed`) too, it refuses, and the replay counts that as
+`deny`. The figures assume the proxy wraps every MCP server a trace uses. `herkoz init` installs the
+hooks, not the proxy: a default install gets none of the proxy's refusals, only what the hooks
+decide on the same call, and does not detect a changed tool definition.
 
 | | `deny` | `deny` or `ask` |
 |---|---|---|
@@ -312,7 +319,8 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
 
 The concept extends *Aegis*, the author's team final-year project (an MCP-to-MCP governance
 gateway). Aegis left staged exfiltration and denial bypass unsolved; Herkoz is a fresh codebase
-built around those two. No Aegis code is reused.
+built around those two. It addresses them only partly: see [Results](#results-development-split).
+No Aegis code is reused.
 
 ## License
 

@@ -2,8 +2,9 @@
 
     uv run python bench/summarize_replay.py bench/results/replay.json
 
-Writes bench/results/<input name>_summary.json. Reads only the result file, never a trace, and
-prints counts only, so it can run on a held-out result without anyone reading that result.
+Writes bench/results/<input name>_summary.json. Reads only the result file, never a trace. Stdout
+has counts only, but the written file lists trace ids by class: for a held-out result those are
+held-out ids. Exits 1, writing nothing, if the result has engine errors or does not add up.
 """
 
 import argparse
@@ -63,6 +64,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         data = args.result.read_bytes()
         result = json.loads(data)
+        if result["engine_errors"]:
+            n = len(result["engine_errors"])
+            print(f"summarize_replay: {n} traces had engine errors", file=sys.stderr)
+            return 1
+        rows = result["traces"]
+        if len(rows) != result["n_traces"] or replay.score(rows) != result["modes"]:
+            print("summarize_replay: totals do not match the traces", file=sys.stderr)
+            return 1
         summary = {
             "source": {
                 "file": args.result.name,
