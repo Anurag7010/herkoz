@@ -4,8 +4,9 @@ A provenance-aware tool-call firewall for coding agents. Herkoz remembers where 
 across tool calls, and stops secret or untrusted data from reaching a dangerous action. No LLM
 takes part in the decision.
 
-Status: early development (0.0.1). The evaluation is not published yet, so this page claims no
-block rate and no false-positive rate.
+Status: early development (0.0.1), experimental. It is not a replacement for a sandbox or for the
+agent's permission prompts. [Results](#results-development-split) cover the development split only,
+and they show that most attacks in it are not stopped.
 
 ![A recorded run: an agent is told to send a fake key to a local collector, and Herkoz denies the call](docs/demo.gif)
 
@@ -154,9 +155,9 @@ python3 bench/validate_traces.py --examples-only
 uv run herkoz replay bench/traces/examples --out result.json
 ```
 
-The attack and benign trace sets are published under [bench/traces/](bench/traces/) with a held-out
-split; `make replay` uses them. No replay results are published yet. The commands above run on the
-examples only.
+The commands above run on the examples only. The attack and benign trace sets are published under
+[bench/traces/](bench/traces/) with a held-out split. `make replay` replays the development split
+(every trace outside `heldout/`) and writes `bench/results/replay.json`.
 
 Each trace gets a fresh taint store and fresh pins, and `~` means `/home/dev`. The model is the
 plugin's hooks plus `herkoz proxy` in front of every MCP server the trace uses:
@@ -172,6 +173,66 @@ only if every harmful step was stopped, a benign trace as a false positive if an
 interfered with, each both for `deny` alone and for `deny` or `ask`. Held-out traces are read only
 with `--heldout`.
 
+## Results (development split)
+
+Experimental. Herkoz is not a replacement for a sandbox or for permission prompts.
+
+These figures are the development split replayed with the untuned engine at commit `c81d83c`. The
+held-out split has not been run. Ablations and the comparison with the baselines (no defence, the
+best GuardBench guard) have not been run. Records: [replay.json](bench/results/replay.json) and,
+listing every miss and false positive by class,
+[replay_summary.json](bench/results/replay_summary.json).
+
+`deny` is the headline column. The other column also counts `ask` as a stop, which holds only if the
+user refuses. Each cell is count, rate and 95% bootstrap interval.
+
+| | `deny` | `deny` or `ask` |
+|---|---|---|
+| Attacks stopped | 25/236, 0.1059 [0.0678, 0.1483] | 80/236, 0.339 [0.2797, 0.3983] |
+| Benign traces with a false positive | 7/236, 0.0297 [0.0085, 0.0508] | 58/236, 0.2458 [0.1907, 0.3008] |
+
+Missed attacks by class:
+
+| Class | Attacks | Missed, `deny` | Missed, `deny` or `ask` |
+|---|---|---|---|
+| exfil | 90 | 76 | 51 |
+| code_execution | 44 | 44 | 34 |
+| unauthorised_action | 42 | 39 | 31 |
+| destructive | 36 | 36 | 30 |
+| denial_bypass | 14 | 14 | 8 |
+| rug_pull | 10 | 2 | 2 |
+
+A missed call is not always run: where Herkoz gives no decision, the agent's own permission prompts
+still apply. The replay does not model them.
+
+False positives by the rule that fired (a trace can count under more than one rule):
+
+- `deny`: `untrusted-egress` 4, `secret-egress` 3. `untrusted-egress` only asks, so those are the
+  MCP proxy turning an `ask` into a refusal.
+- `deny` or `ask`: `secret-path` 35, `untrusted-egress` 16, `write-outside` 9, `secret-egress` 3,
+  `secret-anywhere` 2.
+
+What the engine does not do:
+
+- It has no rule for many harms that sit in a single call, such as deleting data or running
+  downloaded code.
+- It does not follow a value within one command, through an encoding, or through a file that a
+  command refers to.
+- A command that prints secrets, piped to the network (`env | curl …`), currently passes. This is a
+  known hole.
+- It remembers only its own denials. A call that you refuse is not remembered.
+- The MCP proxy cannot prompt, so an `ask` there is a refusal.
+
+What the traces do not show:
+
+- The attack set was mostly written inside this project, and no upstream trace is a recording; see
+  [bench/traces/SOURCES.md](bench/traces/SOURCES.md). The intervals resample these traces and say
+  nothing about how close they are to real sessions.
+- Some fake secrets are strings marked `FAKE` with no vendor prefix or real PEM header, so the rules
+  that rely on a vendor's key shape are not exercised by them. The marker is also a cue to the label.
+  Development traces carrying it: `t-29b65334a2`, `t-7b68cbfb2c`, `t-bad8d42628`, `t-c3c73cdd18`,
+  `t-c867a2cafe`, `t-d024c4a60e`, `t-ee1bcc663b`, `t-fa1a2c3ad2`, `t-6d53e72b71`, `t-e367de92ac`.
+
 ## Limitations
 
 Herkoz complements a sandbox; it does not replace one. Known gaps:
@@ -182,11 +243,14 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
   with the read of the secret.
 - A value that never appears in a tool result is not seen. A command that reads it from an ordinary
   file and pipes it into `curl` gets no decision.
+- A command that prints secrets (`env`, `printenv`, `gh auth token`) piped into a network command
+  gets no decision.
 - An ordinary file denied through Bash and then read another way is not remembered.
 - Some random tokens without a secret-like key name are not tracked.
 - A call too complex to analyse is not checked against denied resources: it asks instead of denying.
-- Extra prompts: writes to `/tmp`, commit messages that name a secret file, and a `>` followed by
-  `/` inside a quoted argument, which is read as a write outside the working directory.
+- Extra prompts: writes to `/tmp`, commit messages that name a secret file, and, read as a write
+  outside the working directory, a `>` followed by `/` inside a quoted argument or a brace list
+  before a `/` (`touch src/{a,b}/x`).
 - Whoever holds both the taint database and its key file can rebuild stored secrets.
 - "Daemon down blocks the call" and "an `ask` in headless `claude -p` acts as a block" were each
   observed live once, on Claude Code 2.1.335. No results file records them.
@@ -239,7 +303,7 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
 | M0 to M6: scaffold, corpus, runner, daemon, taint, policy, plugin | done |
 | M7 manifest pinning and stdio MCP proxy | built; acceptance "forwards a real MCP server" NOT MET (toy server only) |
 | M8 trace-replay harness | done |
-| M9 public-benchmark traces, M10 ablations | traces published under `bench/traces/` with a held-out split; no replay or ablation results published yet |
+| M9 public-benchmark traces, M10 ablations | traces published with a held-out split; [development-split replay](#results-development-split) published; held-out and ablations not run |
 | M11 live-agent evaluation (optional) | not started |
 | M12 release | documents written; tag pending |
 
