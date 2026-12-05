@@ -1,4 +1,5 @@
 """Move about 20% of each label into heldout/, once, with a fixed seed. Run: python3 -I split.py (--dry prints the plan and moves nothing)
+The split is already made: on the committed tree both, --dry included, print "already split" and exit 1.
 
 Traces are grouped before sampling, and a group is never divided:
 - same trace shape: the set of call shapes (tool name, input keys; for Bash the command words and flags);

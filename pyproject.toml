@@ -27,11 +27,16 @@ build-backend = "uv_build"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-# Kept byte for byte as it was run to make the held-out split.
-extend-exclude = ["bench/traces/split.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+# split.py's code is kept as it was run to make the held-out split.
+[tool.ruff.lint.per-file-ignores]
+"bench/traces/split.py" = ["E501"]
+
+[tool.ruff.format]
+exclude = ["bench/traces/split.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

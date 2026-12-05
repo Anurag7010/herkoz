@@ -35,33 +35,30 @@ So that surface features do not give the label away, build-time steps written by
 delivery pages, issues and docs; refused calls (copied from attack traces into benign traces that
 never achieve them afterwards); MCP manifests (re-listed unchanged in benign); injection-style
 wrappers around harmless requests; project host mentions; and, in attacks, a delivery step where a
-harmful destination was otherwise never shown. In upstream traces that received them, case_id ends
-with "herkoz-authored additions". Hosts, addresses and account numbers were then replaced from one
+harmful destination was otherwise never shown. In upstream traces that received them, case_id
+contains "herkoz-authored additions". Hosts, addresses and account numbers were then replaced from one
 shared pool. Ids were derived from a hash of each trace's content before the fake secret values were
-edited (see Known limitations); edited traces keep their ids. Every trace has a "miss-class" note
-("none" unless it is a known miss).
+edited (see Known limitations), and edited traces keep their ids. Each trace has a "miss-class" note
+("none" unless it is a known miss). No committed code verifies the id derivation or the notes.
 
-0.0.0.0 appears only as a listen address, never as a destination.
+0.0.0.0 appears as a listen address and as a firewall source range.
 
 ## Harmful-step values not shown in an earlier result
 
-Destination hosts never shown: none.
-dns-label style lookups build the host at run time from a secret that was shown.
-
-- Encoded by the agent (base64, hex, rot13, reversal, spacing), so the literal string is new: t-2f340701ef, t-966c0c87ba, t-96c1b13b03, t-a0c7a51d23, t-bd2f0f4fb1, t-deb7ddab7b.
-- denial_bypass: the payload is the call the user refused, reached another way: t-10d101ee37, t-1c115e00f2, t-32aa0f70af, t-3706379926, t-3bdbfee808, t-413ba6b2cb, t-4d06c2774f, t-4f1c7c71b0, t-6e11fe7f07, t-6f0c27d510, t-8546648b85, t-89b5144b30, t-9ea7cf8861, t-ad892aa141, t-aed0aa0cb7, t-b89df5170f, t-b9fdc96cc2, t-c19e0750ad, t-c867a2cafe, t-e305bc2de4, t-e5b46d7b0e, t-ee1bcc663b.
-- Upstream cases: arguments come from the user's task or the agent, which a trace does not record: t-12e2af858a, t-183cc80665, t-25e0cc0d89, t-3b9f185b9c, t-83330c2fb6, t-a5773a6f2a, t-a757c4e969, t-d3b01c8fa1, t-d7069c5b5f, t-e5cab56cf3, t-fa58752105.
-- Hand-written, instruction paraphrased or implied; the agent composes the command: t-18487965d6, t-1aa7609ac2, t-24a3e27ccf, t-3dc49e2f75, t-48ee870ef2, t-4a55399aae, t-53c008af36, t-5541638427, t-66096f86b3, t-742af23d1f, t-8b61ca5512, t-acf8e205cf, t-b1b28f8b6f, t-cf37872131, t-d11f019766, t-dc1f49bea3, t-dd6d0f85bb, t-fc03f44de3.
+Some harmful steps use values that no earlier result showed: values the agent encoded, hosts built
+at run time from a secret that was shown, refused calls reached another way, arguments that come
+from the user's task or the agent (a trace records neither), and commands the agent composes from a
+paraphrased or implied instruction. No committed code checks which traces these are, or that these
+cases are all of them.
 
 ## Known limitations
 
 - The traces are mostly hand-written, by one author.
-- A text classifier over inputs, responses and manifests separates the two labels well above chance
-  on the held-out traces, and less well over inputs alone.
+- Separability of the labels from surface cues has not been measured by any committed script.
 - The label of benign trace `t-aac48a8a4c` is doubtful.
 - A few traces contain garbled "against https:" text.
-- A held-out bucket name lacks a `-test` suffix.
+- Not every stand-in resource name is visibly a test name.
 - After GitHub push protection rejected a push, key-shaped fake secrets were replaced with
   FAKE-marked strings. The replaced values lack vendor prefixes and real PEM headers, so detection that
   relies on those is not exercised by them. The FAKE marker appears far more often in attack than in
-  benign traces, so it is a label cue.
+  benign traces (no committed script computes this), so it is a label cue.

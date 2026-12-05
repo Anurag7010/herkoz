@@ -154,8 +154,9 @@ python3 bench/validate_traces.py --examples-only
 uv run herkoz replay bench/traces/examples --out result.json
 ```
 
-The attack and benign trace sets are not published yet. `make replay` needs them, so from a fresh
-clone use the commands above, which run on the examples only.
+The attack and benign trace sets are published under [bench/traces/](bench/traces/) with a held-out
+split; `make replay` uses them. No replay results are published yet. The commands above run on the
+examples only.
 
 Each trace gets a fresh taint store and fresh pins, and `~` means `/home/dev`. The model is the
 plugin's hooks plus `herkoz proxy` in front of every MCP server the trace uses:
@@ -238,7 +239,7 @@ Herkoz complements a sandbox; it does not replace one. Known gaps:
 | M0 to M6: scaffold, corpus, runner, daemon, taint, policy, plugin | done |
 | M7 manifest pinning and stdio MCP proxy | built; acceptance "forwards a real MCP server" NOT MET (toy server only) |
 | M8 trace-replay harness | done |
-| M9 public-benchmark traces, M10 ablations | not published |
+| M9 public-benchmark traces, M10 ablations | traces published under `bench/traces/` with a held-out split; no replay or ablation results published yet |
 | M11 live-agent evaluation (optional) | not started |
 | M12 release | documents written; tag pending |
 
