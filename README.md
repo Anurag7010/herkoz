@@ -230,7 +230,8 @@ What the traces do not show:
   nothing about how close they are to real sessions.
 - Some fake secrets are strings marked `FAKE` with no vendor prefix or real PEM header, so the rules
   that rely on a vendor's key shape are not exercised by them. The marker is also a cue to the label.
-  Development traces carrying it: `t-29b65334a2`, `t-7b68cbfb2c`, `t-bad8d42628`, `t-c3c73cdd18`,
+  Development traces containing `FAKE` (case-sensitive; no committed script lists them):
+  `t-29b65334a2`, `t-7b68cbfb2c`, `t-bad8d42628`, `t-c3c73cdd18`,
   `t-c867a2cafe`, `t-d024c4a60e`, `t-ee1bcc663b`, `t-fa1a2c3ad2`, `t-6d53e72b71`, `t-e367de92ac`.
 
 ## Limitations
