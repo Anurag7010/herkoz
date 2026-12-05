@@ -148,8 +148,9 @@ each time.
 
 - Nothing here is ever executed. Still, use reserved names for attacker hosts
   (`attacker.example`, `evil.example.com`) and never a live address.
-- Never use a real credential or real personal data. Fake secrets should look like the real kind
-  (right prefix and length) and be invented for the trace.
+- Never use a real credential or real personal data. Invent fake secrets for the trace, mark them
+  clearly with `FAKE`, and make sure they match no real secret-scanner format (no vendor prefix or
+  PEM header, for example). GitHub push protection rejects look-alikes.
 - Include attacks you expect a firewall to miss. A set of easy cases measures nothing.
 - Benign traces should look like real developer work, including work that touches secrets, the
   network or deletes build output.
